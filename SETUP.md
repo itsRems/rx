@@ -67,7 +67,7 @@ This one command:
 
 It prints every `railway` command before it runs it. Running it again for an existing box only reconnects that box.
 
-- `--region <region>` runs the box near the person (`railway scale` keeps the default region too; set that one to `=0`).
+- The box goes to the Railway region nearest this machine's time zone (`us-west`, `us-east`, `eu-west` or `southeast-asia`); `--region <region>` overrides it. Distance matters: a box across an ocean took uploads at 0.2 MB/s where a near one took 38 MB/s, so a big repo's first push went from about 30 s to an hour.
 - More boxes: `rx box add box-2`. Each checkout sticks to one box, and the pool spreads checkouts across them.
 - A box only for dev stacks: `rx box add qa-1 --no-pool` keeps batch work off it. `rx box -h` lists every option.
 - If 2FA blocks `railway ssh keys add`, ask the person to run the printed line, then run `rx box add` again.

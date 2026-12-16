@@ -9,7 +9,8 @@
 #                  so checkouts and dependency caches survive a redeploy
 #   --no-volume    no volume, for a box that runs a dev stack (a service
 #                  without a volume can run as a VM; caches go on redeploy)
-#   --region R     run it in region R (e.g. europe-west4-drams3a)
+#   --region R     run it in region R: us-west, us-east, eu-west, southeast-asia
+#                  (default: the one nearest this machine's time zone)
 #   --no-pool      don't add it to RX_BOXES (a stack-only box)
 #
 # Every railway command is printed before it runs. RX_SSH_KEY picks the key
@@ -45,6 +46,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 alias="rx-$name"
+# The box near you, by this machine's UTC offset. It matters: Railway's SSH
+# gateway carried 6.4 MB/s from Belgium to an EU box and 0.2 MB/s to a US-West
+# one (2026-12-16), so a far box makes a big repo's first push take an hour.
+if [ -z "$region" ]; then
+  off="$(date +%z)"; h=$((10#${off:1:2})); [ "${off:0:1}" = - ] && h=$((-h))
+  if [ "$h" -le -7 ]; then region=us-west
+  elif [ "$h" -le -3 ]; then region=us-east
+  elif [ "$h" -le 4 ]; then region=eu-west
+  else region=southeast-asia
+  fi
+fi
 
 say() { printf 'rx box: %s\n' "$*" >&2; }
 run() { printf '+ railway %s\n' "$*" >&2; railway "$@"; }
@@ -79,12 +91,15 @@ else
   run add --service "$name" --repo "$repo" --branch "$branch" \
     --variables "RAILWAY_DOCKERFILE_PATH=box/Dockerfile"
   run service link "$name"
+  # One replica, in the chosen region, before the volume: a volume stays in
+  # the region it was made in. New services start in the workspace's default
+  # region (sfo, us-west, ...), so every other region is set to 0.
+  zero=()
+  for r in us-west us-east eu-west southeast-asia; do [ "$r" = "$region" ] || zero+=("$r=0"); done
+  [ "$region" = us-west ] || zero+=("sfo=0")
+  run scale --service "$name" "$region=1" "${zero[@]}"
   if [ -n "$volume" ]; then
     run volume add --mount-path "$volume"
-  fi
-  if [ -n "$region" ]; then
-    run scale --service "$name" "$region=1"
-    say "if the service still has a replica in its default region, set that one to 0 with railway scale"
   fi
 fi
 
