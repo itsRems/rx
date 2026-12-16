@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# rx box add <name> [--volume PATH | --no-volume] [--region REGION] [--no-pool]
+#
+# Makes a Railway service <name> from rx's box image in the Railway project
+# linked in $RX_CONFIG_DIR/railway (or the current folder), waits for it to
+# deploy, connects it over SSH as rx-<name>, and adds it to RX_BOXES.
+#
+#   --volume PATH  mount a volume at PATH (default: the first RX_ROOTS folder),
+#                  so checkouts and dependency caches survive a redeploy
+#   --no-volume    no volume, for a box that runs a dev stack (a service
+#                  without a volume can run as a VM; caches go on redeploy)
+#   --region R     run it in region R (e.g. europe-west4-drams3a)
+#   --no-pool      don't add it to RX_BOXES (a stack-only box)
+#
+# Every railway command is printed before it runs. RX_SSH_KEY picks the key
+# (default ~/.ssh/id_ed25519_rx; made and registered when missing).
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+
+cfg="${RX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rx}"
+# shellcheck disable=SC1091
+[ -f "$cfg/config" ] && . "$cfg/config"
+repo="${RX_BOX_REPO:-itsRems/rx}"
+branch="${RX_BOX_BRANCH:-box}"
+key="${RX_SSH_KEY:-$HOME/.ssh/id_ed25519_rx}"
+
+[ "${1:-}" = add ] || usage
+shift
+name="${1:-}"
+[ -n "$name" ] && [ "${name#-}" = "$name" ] || usage
+shift
+set -f; roots=(${RX_ROOTS:-$HOME}); set +f
+volume="${roots[0]}"
+region=""
+pool=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --volume) volume="$2"; shift 2 ;;
+    --no-volume) volume=""; shift ;;
+    --region) region="$2"; shift 2 ;;
+    --no-pool) pool=0; shift ;;
+    -h|--help) usage ;;
+    *) echo "rx box: unknown option $1" >&2; usage ;;
+  esac
+done
+alias="rx-$name"
+
+say() { printf 'rx box: %s\n' "$*" >&2; }
+run() { printf '+ railway %s\n' "$*" >&2; railway "$@"; }
+
+command -v railway >/dev/null || { say "needs the railway CLI (https://docs.railway.com/cli)"; exit 1; }
+[ -d "$cfg/railway" ] && cd "$cfg/railway"
+if ! railway status >/dev/null 2>&1; then
+  say "no Railway project linked here ($(pwd)). Make one first:"
+  say "  mkdir -p $cfg/railway && cd $cfg/railway && railway init --name rx --workspace <workspace>"
+  exit 1
+fi
+
+# The SSH key, made and registered once. A key can belong to one Railway
+# account only, so rx uses its own.
+if [ ! -f "$key" ]; then
+  say "making SSH key $key"
+  mkdir -p "$(dirname "$key")"
+  ssh-keygen -q -t ed25519 -f "$key" -N "" -C rx
+fi
+fp="$(ssh-keygen -lf "$key.pub" | awk '{print $2}')"
+if ! railway ssh keys list 2>/dev/null | sed '/^Local Keys/,$d' | grep -qF "$fp"; then
+  run ssh keys add --key "$key.pub" --name rx \
+    || { say "registering the key failed; with 2FA on, run that line yourself, then run this again"; exit 1; }
+fi
+
+# Run again for a box that exists, it only reconnects it (SSH config, rx config).
+exists="$(railway service list --json 2>/dev/null \
+  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).some(x=>x.name===process.argv[1])?1:0)}catch{console.log(0)}})' "$name" || echo 0)"
+if [ "$exists" = 1 ]; then
+  say "$name already exists in this project; connecting it"
+else
+  run add --service "$name" --repo "$repo" --branch "$branch" \
+    --variables "RAILWAY_DOCKERFILE_PATH=box/Dockerfile"
+  run service link "$name"
+  if [ -n "$volume" ]; then
+    run volume add --mount-path "$volume"
+  fi
+  if [ -n "$region" ]; then
+    run scale --service "$name" "$region=1"
+    say "if the service still has a replica in its default region, set that one to 0 with railway scale"
+  fi
+fi
+
+say "waiting for $name to deploy (a first build takes a few minutes)"
+status=""
+for _ in $(seq 1 90); do
+  status="$(railway service status --service "$name" 2>&1 || true)"
+  case "$status" in
+    *SUCCESS*) break ;;
+    *FAILED*|*CRASHED*|*REMOVED*)
+      say "the deploy failed: railway logs --service $name --build --lines 100"
+      exit 1 ;;
+  esac
+  sleep 10
+done
+case "$status" in *SUCCESS*) ;; *) say "still not deployed after 15 minutes: railway service status --service $name"; exit 1 ;; esac
+
+mkdir -p "$cfg"
+touch "$cfg/ssh_config"
+chmod 600 "$cfg/ssh_config"
+run ssh config --service "$name" --path "$cfg/ssh_config" -i "$key" --alias "$alias"
+
+# Add the box to a space-separated list variable in the config, keeping the
+# list's order; append the line when the variable isn't set there yet.
+add_to() { # add_to <VAR> <word>
+  local var="$1" word="$2" file="$cfg/config" cur
+  touch "$file"
+  cur="$(sed -n "s/^$var=\"\\(.*\\)\"\$/\\1/p" "$file" | tail -1)"
+  case " $cur " in *" $word "*) return 0 ;; esac
+  if grep -q "^$var=" "$file"; then
+    local new="${cur:+$cur }$word" tmp
+    tmp="$(mktemp "$file.XXXXXX")"
+    awk -v v="$var" -v n="$new" 'index($0, v "=") == 1 { $0 = v "=\"" n "\"" } { print }' "$file" > "$tmp"
+    mv -f "$tmp" "$file"
+  else
+    printf '%s="%s"\n' "$var" "$word" >> "$file"
+  fi
+  say "$var now: $(sed -n "s/^$var=\"\\(.*\\)\"\$/\\1/p" "$file" | tail -1)"
+}
+[ "$pool" = 1 ] && add_to RX_BOXES "$alias"
+# A config that pins box order gets the new box at the end (never reordered).
+grep -q '^RX_BOX_ORDER=' "$cfg/config" 2>/dev/null && add_to RX_BOX_ORDER "$alias"
+
+if RX_CONFIG_DIR="$cfg" "$(dirname "$0")/rxssh" -o ConnectTimeout=10 "$alias" true 2>/dev/null; then
+  say "$alias is ready: rx --box $alias -- uname -a"
+else
+  say "$alias deployed, but SSH doesn't answer yet; try rx doctor in a minute"
+fi

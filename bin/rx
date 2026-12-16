@@ -16,6 +16,7 @@
 #   rx --mac [--back] [--no-install] -- <command...>
 #   rx doctor            check the config and every box
 #   rx ports <host> <port,port,...>   forward a box's ports to 127.0.0.1 here
+#   rx box add <name> [--volume PATH | --no-volume]   make a Railway box (rx box -h)
 #
 # Configuration lives in ${RX_CONFIG_DIR:-~/.config/rx}: `config` (shell
 # variables, see examples/config), `ssh_config` (written by
@@ -84,6 +85,7 @@ roots="${RX_ROOTS:-$HOME}"
 
 case "${1:-}" in
   ports) shift; exec node "$RX_HOME/bin/rx-ports.mjs" "$@" ;;
+  box) shift; exec "$RX_HOME/bin/rx-box" "$@" ;;
   doctor)
     rc=0
     echo "rx $(git -C "$RX_HOME" rev-parse --short HEAD 2>/dev/null || echo '?') at $RX_HOME"
