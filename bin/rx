@@ -575,8 +575,16 @@ set -e
 
 if [ "$attach" = 1 ] && [ "$rc" -ne 255 ] && [ ${#withs[@]} -gt 0 ]; then
   for dir in $(printf '%s\n' "${withs[@]}" | sort -u); do
-    "$SSH" "$box" "cd $(q "$dir") && if [ -e /tmp/rx/attach-$token.stamp ]; then find . -type f -newer /tmp/rx/attach-$token.stamp ! -path '*/node_modules/*' -print0 | COPYFILE_DISABLE=1 tar --null -T - -cf -; else tar -cf - -T /dev/null; fi" \
-      | tar -xf - -C "$dir" || echo "rx: could not bring back what the command wrote in $dir" >&2
+    # A folder that isn't on the box sends nothing; a file still being written
+    # (a browser profile) is skipped rather than failing the whole folder.
+    if ! "$SSH" "$box" "cd $(q "$dir") 2>/dev/null || exit 0; tf=; tar --version 2>/dev/null | grep -q GNU && tf='--ignore-failed-read --warning=no-file-changed'; if [ -e /tmp/rx/attach-$token.stamp ]; then find . -type f -newer /tmp/rx/attach-$token.stamp ! -path '*/node_modules/*' -print0 | COPYFILE_DISABLE=1 tar --null -T - \$tf -cf - || [ \$? = 1 ]; fi" \
+      > "$tmp/back.tar" 2> "$tmp/back.err"; then
+      echo "rx: could not collect what the command wrote in $dir: $(tail -1 "$tmp/back.err")" >&2
+      continue
+    fi
+    [ -s "$tmp/back.tar" ] || continue
+    tar -xf "$tmp/back.tar" -C "$dir" 2> "$tmp/untar.err" \
+      || echo "rx: could not bring back what the command wrote in $dir: $(tail -1 "$tmp/untar.err")" >&2
   done
   "$SSH" "$box" "rm -f /tmp/rx/attach-$token.stamp" || true
 fi
