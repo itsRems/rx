@@ -359,6 +359,35 @@ fi
 if [ -n "\$nv" ] && nb="\$(mise where "node@\$nv" 2>/dev/null)" && [ -d "\$nb/bin" ]; then
   export PATH="\$nb/bin:\$PATH"
 fi
+# Every other tool the checkout pins through mise (Go, Bun, Rust, linters),
+# installed once per box, also from / so the repo's own mise hooks never run
+# here, then put straight on PATH. A tool that can't install on a box (one
+# that needs sudo) is skipped; the run goes on without it.
+if command -v mise >/dev/null 2>&1; then
+  pins="\$(mise current 2>/dev/null | awk 'NF >= 2 && \$1 != "node" { print \$1 "@" \$2 }' || true)"
+  if [ -n "\$pins" ]; then
+    stamp="/tmp/rx/mise-\$(printf '%s' "\$pins" | sha1 | cut -c1-12).ok"
+    if [ ! -e "\$stamp" ]; then
+      ( cd /; flock 7
+        missing=""
+        for t in \$pins; do mise where "\$t" >/dev/null 2>&1 || missing="\$missing \$t"; done
+        if [ -n "\$missing" ]; then
+          echo "rx: installing the checkout's pinned tools on this box (once):\$missing" >&2
+          mise install \$missing >/tmp/rx/mise-install.log 2>&1 \\
+            || echo "rx: some pinned tools did not install here (details: /tmp/rx/mise-install.log on the box)" >&2
+        fi
+        # The PATH they need, worked out once and kept in the stamp.
+        dirs=""
+        for t in \$pins; do
+          d="\$(mise where "\$t" 2>/dev/null)" || continue
+          if [ -d "\$d/bin" ]; then dirs="\$d/bin:\$dirs"; else dirs="\$d:\$dirs"; fi
+        done
+        printf '%s' "\$dirs" > "\$stamp"
+      ) 7>/tmp/rx/mise.lock 3<&- 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&-
+    fi
+    if [ -s "\$stamp" ]; then export PATH="\$(cat "\$stamp")\$PATH"; fi
+  fi
+fi
 # Rust for checkouts that pin a toolchain (rust-toolchain.toml at the root or
 # one level down, as native/ has): rustup once per host (on a Linux box, on the
 # volume; on a Mac, its own ~/.cargo) and each pinned toolchain once, under a
