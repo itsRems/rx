@@ -2,7 +2,8 @@
 
 # Your boxes for batch work (tests, typecheck, lint, builds), by their alias in
 # ~/.config/rx/ssh_config. A checkout always lands on the same one.
-RX_BOXES="rx-box-1"
+# `rx box add <name>` appends to this list.
+RX_BOXES=""
 
 # Folders whose checkouts rx may mirror. The box keeps its state under
 # <folder>/.rx, so mount a batch box's volume at this same path.
