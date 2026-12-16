@@ -313,7 +313,9 @@ if [ -f "\$profile" ]; then . "./\$profile"; fi
 # 4) through its install and its command. A server test run takes 3: one run
 # of 4 vitest workers uses about 11 GB of the box's 22 GiB, so a test run and
 # a typecheck fit side by side, and anything more waits instead of being
-# killed. Slot i is held on fd 20+i, which the command never inherits.
+# killed. Slot i is held on fd 20+i, which the command never inherits, and
+# neither does any setup step: a daemon one of them leaves behind (a build
+# server a postinstall started) must never hold this checkout or a slot.
 n="\${slots:-\${RX_SLOTS:-4}}"
 need=1
 if declare -F rx_slots >/dev/null; then need="\$(rx_slots "\$cmd")"; fi
@@ -345,10 +347,12 @@ if [ "\$stack" = 1 ]; then echo "\$tree" > "/tmp/rx/\$key.stack-tree"; fi
 # ones.
 nv="\$(mise current node 2>/dev/null | awk '{print \$1}' || true)"
 if [ -n "\$nv" ] && ! mise where "node@\$nv" >/dev/null 2>&1; then
-  ( flock 7; mise where "node@\$nv" >/dev/null 2>&1 || {
+  # From / so the checkout's own mise hooks (dev-machine setup: a repo can
+  # install every tool or start a build server there) never run on a box.
+  ( cd /; flock 7; mise where "node@\$nv" >/dev/null 2>&1 || {
       echo "rx: installing Node \$nv on this box (once)" >&2
       mise install "node@\$nv" >&2 && mise exec "node@\$nv" -- corepack enable && mise reshim
-    } ) 7>/tmp/rx/mise.lock
+    } ) 7>/tmp/rx/mise.lock 3<&- 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&-
 fi
 # That Node straight on PATH: every call through mise's shims starts a
 # process with a pool of threads of its own.
@@ -385,7 +389,7 @@ if [ -n "\$rustpin" ]; then
       echo "rx: installing Rust \$ch on this host (once)" >&2
       ( cd "\$(dirname "\$f")" && rustup toolchain install >&2 )
     done
-  ) 7>/tmp/rx/rustup.lock
+  ) 7>/tmp/rx/rustup.lock 3<&- 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&-
 fi
 [ "\$stack" = 1 ] && export PATH="\$PATH:\$rxd/bin"
 # A QA command's browser: Playwright's own builds for each version this
@@ -399,7 +403,7 @@ if [ "\$attach" = 1 ]; then
         echo "rx: installing Playwright's browsers for \$v on this host (once)" >&2
         deps=""; [ "\$(uname)" = Linux ] && deps=--with-deps
         node "\$cli" install \$deps chromium chromium-headless-shell >/dev/null 2>&1 && touch "/tmp/rx/pw-\$v.ok"
-      } ) 7>/tmp/rx/pw.lock
+      } ) 7>/tmp/rx/pw.lock 3<&- 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&-
   done
 fi
 if [ "\$install" = 1 ] && [ "\$attach" != 1 ] && [ -f pnpm-lock.yaml ]; then
@@ -407,7 +411,7 @@ if [ "\$install" = 1 ] && [ "\$attach" != 1 ] && [ -f pnpm-lock.yaml ]; then
   if [ "\$(cat node_modules/.rx-lock 2>/dev/null || true)" != "\$h" ]; then
     echo "rx: installing dependencies (pnpm-lock.yaml changed)" >&2
     # The store sits on the same volume as the checkouts so installs hardlink.
-    CI=1 pnpm install --frozen-lockfile --store-dir \$rxd/pnpm-store >&2
+    CI=1 pnpm install --frozen-lockfile --store-dir \$rxd/pnpm-store >&2 3<&- 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&-
     echo "\$h" > node_modules/.rx-lock
   fi
 fi
