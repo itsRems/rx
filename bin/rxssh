@@ -1,0 +1,17 @@
+#!/bin/sh
+# OpenSSH to an rx box with one shared connection per box (ControlMaster), so
+# every call after the first skips the handshake. Hosts live in
+# $RX_CONFIG_DIR/ssh_config (written by `railway ssh config --path`, or by
+# hand for any SSH host); ~/.ssh/config is never touched.
+cfg="${RX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rx}"
+# The shared connection outlives this call by ControlPersist and keeps its cwd:
+# started from a checkout, it would hold that folder open (a copy-on-write
+# clone could not be unmounted until the connection timed out).
+cd / || exit 255
+# Control sockets in a short private folder: a Unix socket path is capped at
+# about 100 bytes, and config folders can be deep.
+socks="${RX_SOCK_DIR:-/tmp/rx-$(id -u)}"
+mkdir -p "$socks" && chmod 700 "$socks"
+exec ssh -F "$cfg/ssh_config" \
+  -o ControlMaster=auto -o ControlPath="$socks/cm-%C" -o ControlPersist=10m \
+  -o BatchMode=yes "$@"

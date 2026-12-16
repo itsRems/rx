@@ -1,0 +1,14 @@
+#!/usr/bin/perl
+# rx-setsid <command...>: setsid(1) for macOS hosts, which have none. Runs the
+# command as the leader of a new session and process group, so rx can stop
+# everything it starts with one signal to the group.
+use strict;
+use POSIX qw(setsid);
+if (getpgrp() == $$) {
+    # Already a group leader, which setsid refuses: carry on in a child.
+    my $pid = fork();
+    die "rx-setsid: fork: $!" unless defined $pid;
+    if ($pid) { waitpid($pid, 0); exit($? >> 8); }
+}
+setsid() or die "rx-setsid: setsid: $!";
+exec { $ARGV[0] } @ARGV or die "rx-setsid: $ARGV[0]: $!";

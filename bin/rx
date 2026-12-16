@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+# rx: run a command for the current git checkout on a remote box.
+#
+# The box mirrors this checkout at the same absolute path. rx snapshots the
+# working tree (staged, unstaged, untracked, deletions) into a git tree object
+# through a scratch index, pushes HEAD and that tree over SSH into a bare repo
+# on the box, checks them out there, installs dependencies when the lockfile
+# changed, then runs the command with live output and exits with its exit
+# code. No commit is created and nothing here signs anything. The box holds no
+# credentials: code only moves over SSH from this machine, and the box cannot
+# push anywhere.
+#
+#   rx [--box NAME] [--back] [--no-install] -- <command...>
+#   rx --stack [--box NAME] -- <command...>
+#   rx --attach [--box NAME] [--with DIR]... -- <command...>
+#   rx --mac [--back] [--no-install] -- <command...>
+#   rx doctor            check the config and every box
+#   rx ports <host> <port,port,...>   forward a box's ports to 127.0.0.1 here
+#
+# Configuration lives in ${RX_CONFIG_DIR:-~/.config/rx}: `config` (shell
+# variables, see examples/config), `ssh_config` (written by
+# `railway ssh config --path`), and `repos/<repo>.sh` per repository.
+#
+# Without --box (or RX_BOX), a checkout always goes to the same box of
+# RX_BOXES, picked from its path, so its install stays warm there and the
+# boxes share the work.
+#
+# One argument is run as a shell string (rx -- 'pnpm a && pnpm b'); several are
+# quoted one by one. Each run holds slots on the box (RX_SLOTS, default 4)
+# through its install and command: one, unless the repo's profile says more
+# (rx_slots). --back applies the files the command created, changed or
+# deleted to this checkout as a patch (codegen, lint --fix); if you edited one
+# of them meanwhile, nothing is applied and the patch is kept.
+#
+# --stack is for a long-running command, a dev stack: it holds no slots, and
+# while it runs every change to this checkout is sent to the box as it
+# settles, so servers that watch their files (nodemon, Vite) reload as they do
+# here. A lockfile change needs a restart. Whatever the command leaves running
+# in its process group stops when it exits.
+#
+# --attach runs a command beside a running --stack, in the same copy of this
+# checkout (a browser QA scenario against that stack): it waits until the copy
+# holds this checkout's current state, holds no slots, installs nothing. Files
+# outside the checkout don't exist on the box, so each --with DIR, and the
+# directory of every argument under a temp folder (/tmp, /private/tmp,
+# /var/folders), is sent to the same path there first, and the files the
+# command creates or changes in it come back when it exits.
+#
+# --mac is for work that needs macOS (xcodebuild, a native app's headless
+# tests): it runs on the first Mac runner of RX_MACS with a free slot, and on
+# this machine when none has one (or RX_MACS is empty).
+#
+# A repository can ship a profile (.rx/profile.sh, or RX_PROFILE from
+# repos/<repo>.sh) that the box sources: rx_slots "<cmd>" says how many slots a
+# command needs, rx_before runs right before the command (env, helpers).
+set -euo pipefail
+
+usage() {
+  sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+  exit 2
+}
+
+now() { printf '%s' "${EPOCHREALTIME:-$(date +%s)}"; }
+t_start="$(now)"
+
+# Follow symlinks (rx is linked into ~/.local/bin) to find the real install.
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+RX_HOME="$(cd "$(dirname "$self")/.." && pwd)"
+export RX_CONFIG_DIR="${RX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rx}"
+# shellcheck disable=SC1091
+[ -f "$RX_CONFIG_DIR/config" ] && . "$RX_CONFIG_DIR/config"
+SSH="$RX_HOME/bin/rxssh"
+box="${RX_BOX:-}"
+boxes="${RX_BOXES:-}"
+slots="${RX_SLOTS:-}"
+# Folders whose checkouts may be mirrored; the first one containing the
+# checkout also holds the box's rx state (.rx), so a box volume mounted at that
+# folder keeps the dependency store beside the copies.
+roots="${RX_ROOTS:-$HOME}"
+
+case "${1:-}" in
+  ports) shift; exec node "$RX_HOME/bin/rx-ports.mjs" "$@" ;;
+  doctor)
+    rc=0
+    echo "rx $(git -C "$RX_HOME" rev-parse --short HEAD 2>/dev/null || echo '?') at $RX_HOME"
+    echo "config: $RX_CONFIG_DIR"
+    [ -f "$RX_CONFIG_DIR/config" ] || { echo "  missing $RX_CONFIG_DIR/config (copy examples/config)"; rc=1; }
+    [ -f "$RX_CONFIG_DIR/ssh_config" ] || { echo "  missing $RX_CONFIG_DIR/ssh_config (railway ssh config --path $RX_CONFIG_DIR/ssh_config ...)"; rc=1; }
+    for t in git node python3 ssh; do command -v "$t" >/dev/null || { echo "  missing $t on this machine"; rc=1; }; done
+    echo "roots: $roots"
+    [ -n "$boxes" ] || { echo "  RX_BOXES is empty: no box to run on"; rc=1; }
+    for h in $boxes ${RX_MACS:-}; do
+      out="$("$SSH" -o ConnectTimeout=8 "$h" 'mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || sysctl -n hw.memsize 2>/dev/null); cpu=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || sysctl -n hw.ncpu); pids=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo -); echo "$(uname -sm), cpu=$cpu mem=$mem pids=$pids, disk free $(df -Pk / | awk "NR==2{print int(\$4/1048576)}") GB, $(command -v git >/dev/null && echo git) $(command -v flock >/dev/null && echo flock) $(command -v mise >/dev/null && echo mise)"' 2>&1)" \
+        && echo "  $h: $out" || { echo "  $h: UNREACHABLE: $(echo "$out" | tail -1)"; rc=1; }
+    done
+    exit "$rc" ;;
+esac
+back=0
+install=1
+stack=0
+attach=0
+withs=()
+mac=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --box) box="$2"; shift 2 ;;
+    --back) back=1; shift ;;
+    --no-install) install=0; shift ;;
+    --stack) stack=1; shift ;;
+    --attach) attach=1; shift ;;
+    --with) withs+=("$2"); shift 2 ;;
+    --mac) mac=1; shift ;;
+    --) shift; break ;;
+    -h|--help) usage ;;
+    -*) echo "rx: unknown option $1" >&2; usage ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || usage
+if [ "$stack" = 1 ] && [ "$back" = 1 ]; then echo "rx: --stack and --back don't mix" >&2; exit 2; fi
+if [ "$attach" = 1 ] && { [ "$stack" = 1 ] || [ "$back" = 1 ]; }; then echo "rx: --attach mixes with neither --stack nor --back" >&2; exit 2; fi
+if [ "$attach" = 0 ] && [ ${#withs[@]} -gt 0 ]; then echo "rx: --with needs --attach" >&2; exit 2; fi
+if [ "$attach" = 1 ]; then
+  # Every argument word under a temp folder brings its directory along: the
+  # scenario, its harness and where it writes its screenshots.
+  set -f
+  for arg in "$@"; do
+    for word in $arg; do
+      case "$word" in
+        /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*)
+          if [ -d "$word" ]; then withs+=("$word"); elif [ -f "$word" ]; then withs+=("$(dirname "$word")"); fi ;;
+      esac
+    done
+  done
+  set +f
+fi
+if [ $# -eq 1 ]; then cmd="$1"; else cmd="$(printf '%q ' "$@")"; fi
+
+root="$(git rev-parse --show-toplevel)"
+base=""
+set -f
+for r in $roots; do
+  r="${r%/}"
+  case "$root/" in "$r"/*) base="$r"; break ;; esac
+done
+set +f
+if [ -z "$base" ]; then echo "rx: $root is outside RX_ROOTS ($roots), which is all rx mirrors" >&2; exit 2; fi
+if [ -z "$boxes" ] && [ -z "$box" ] && [ "$mac" = 0 ]; then
+  echo "rx: no boxes configured (RX_BOXES in $RX_CONFIG_DIR/config); see SETUP.md" >&2; exit 2
+fi
+common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)"
+gitdir="$(git -C "$root" rev-parse --absolute-git-dir)"
+repo="$(basename "$(dirname "$common")")"
+sha1() { if command -v sha1sum >/dev/null 2>&1; then sha1sum "$@"; else shasum "$@"; fi; }
+key="$(printf '%s' "$root" | sha1 | cut -c1-12)"
+# The repository's own settings (RX_PROFILE, ...), kept by you, not the repo.
+# shellcheck disable=SC1090
+[ -f "$RX_CONFIG_DIR/repos/$repo.sh" ] && . "$RX_CONFIG_DIR/repos/$repo.sh"
+profile="${RX_PROFILE:-.rx/profile.sh}"
+if [ "$mac" = 1 ] && { [ "$stack" = 1 ] || [ "$attach" = 1 ]; }; then echo "rx: --mac mixes with neither --stack nor --attach" >&2; exit 2; fi
+# --mac: the first Mac runner with a free slot, else this Mac. A runner that
+# doesn't answer within a few seconds counts as busy.
+if [ "$mac" = 1 ] && [ -z "$box" ]; then
+  for h in ${RX_MACS:-}; do
+    free="$("$SSH" -o ConnectTimeout=4 "$h" 'PATH=/opt/homebrew/bin:$PATH; mkdir -p /tmp/rx; f=0; for i in $(seq 1 "${RX_SLOTS:-4}"); do exec 8>"/tmp/rx/slot-$i.lock"; flock -n 8 && f=$((f + 1)); exec 8>&-; done; echo "$f"' 2>/dev/null || echo 0)"
+    case "$free" in ''|*[!0-9]*) free=0 ;; esac
+    if [ "$free" -gt 0 ]; then box="$h"; break; fi
+  done
+  if [ -z "$box" ]; then
+    echo "rx: no Mac runner has a free slot; running on this Mac" >&2
+    cd "$root"
+    exec bash -c "$cmd"
+  fi
+  echo "rx: running on $box" >&2
+fi
+set -f; pool=($boxes); set +f
+# Rendezvous hashing: the box whose hash with this checkout is highest, so
+# adding a box moves only the checkouts it wins, not all of them.
+if [ -z "$box" ]; then
+  best=-1
+  for b in "${pool[@]}"; do
+    h=$(( 0x$(printf '%s %s' "$key" "$b" | sha1 | cut -c1-8) ))
+    if [ "$h" -gt "$best" ]; then best=$h; box=$b; fi
+  done
+fi
+# RX_BOX_INDEX for the repo's profile: the box's place in RX_BOX_ORDER (default
+# RX_BOXES), for anything a box must not share with another (a range of
+# databases on a shared test store). Keep the order fixed once in use, so
+# taking a box out of the pool never hands its share to another.
+boxindex=-1
+set -f; order=(${RX_BOX_ORDER:-$boxes}); set +f
+for i in "${!order[@]}"; do [ "${order[$i]}" = "$box" ] && boxindex=$i; done
+# A host whose own disk holds checkouts at the same paths (another Mac of
+# yours) gets every rx path under a prefix: RX_PREFIX_<host, - as _>.
+pvar="RX_PREFIX_${box//[^A-Za-z0-9]/_}"
+rprefix="${!pvar:-}"
+rxd="$rprefix$base/.rx"
+rroot="$rprefix$root"
+bare="$rxd/$repo.git"
+# A macOS host's non-interactive shell has no Homebrew on PATH (bash 5, flock,
+# mise) and no docker (OrbStack's, after everything else).
+rpath='PATH=/opt/homebrew/bin:$PATH:$HOME/.orbstack/bin'
+
+sha="$(git -C "$root" rev-parse HEAD)"
+mkdir -p "$RX_CONFIG_DIR/state"
+grep -qxF -- "$root" "$RX_CONFIG_DIR/state/roots" 2>/dev/null || printf '%s\n' "$root" >> "$RX_CONFIG_DIR/state/roots"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rx.XXXXXX")"
+keeper=""
+syncer=""
+cleanup() {
+  if [ -n "$syncer" ]; then pkill -P "$syncer" 2>/dev/null || true; kill "$syncer" 2>/dev/null || true; fi
+  if [ -n "$keeper" ]; then kill "$keeper" 2>/dev/null || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
+
+# Snapshot through a copy of the real index, so only files whose stat changed
+# get hashed, and the real index, branch and files are never touched.
+cp "$gitdir/index" "$tmp/index" 2>/dev/null || true
+GIT_INDEX_FILE="$tmp/index" git -C "$root" add -A
+tree="$(GIT_INDEX_FILE="$tmp/index" git -C "$root" write-tree)"
+changed="$(git -C "$root" diff --name-only "$sha" "$tree" | wc -l | tr -d ' ')"
+
+q() { printf '%q' "$1"; }
+
+# The remote half is one SSH session, so its lock on this checkout lasts
+# exactly as long as the session. The command runs in its own process group,
+# and a watcher kills that group when the session's stdin closes: when this
+# Mac-side rx exits or is interrupted, nothing keeps running on the box.
+token="$key-$$-$RANDOM"
+remote_script="$(cat <<EOF
+set -e
+rm -f /tmp/rx/run-$token.sh
+exec 3<&0
+# A run whose command never started (a full box, a failed checkout) must
+# never read as a pass: it exits 125 whatever went wrong before it.
+ran=0
+trap '[ "\$ran" = 1 ] || { echo "rx: the command never ran on this box" >&2; exit 125; }' EXIT
+export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+# macOS hosts have no setsid(1) and no sha1sum: rx ships rx-setsid for them.
+sha1() { if command -v sha1sum >/dev/null 2>&1; then sha1sum "\$@"; else shasum "\$@"; fi; }
+# The box shows 48 CPUs but allows 24, and Railway caps a service at 1000
+# processes and threads: runtimes that size their pools by the CPUs they see
+# (Go's esbuild, Rust's turbo and mise, Bun, libuv) would exhaust it.
+export GOMAXPROCS=4 TOKIO_WORKER_THREADS=4 RAYON_NUM_THREADS=4 UV_THREADPOOL_SIZE=4
+# Vite's bundler (rolldown) sizes its own pools and ignores those: a QA
+# stack's two dev servers started 192 rolldown threads on a box (12-14), and
+# the stack hit the 1000 cap while starting. Only on the boxes: the mini has
+# no such cap and its dev servers are faster with their own sizes.
+if [ "\$(uname)" = Linux ]; then export ROLLDOWN_WORKER_THREADS=4 ROLLDOWN_MAX_BLOCKING_THREADS=8; fi
+# Your shell has no RAILWAY_* variables, and apps read some of them (one that
+# sees RAILWAY_ENVIRONMENT_ID thinks it is a Railway deploy), so installs and
+# the command run without the ones Railway sets on the box's service.
+for v in \$(compgen -e | grep '^RAILWAY_' || true); do unset "\$v"; done
+root=$(q "$rroot"); bare=$(q "$bare"); sha=$(q "$sha"); tree=$(q "$tree"); rxd=$(q "$rxd")
+if command -v setsid >/dev/null 2>&1; then SETSID=setsid; else SETSID="\$rxd/bin/rx-setsid"; fi
+key=$(q "$key"); back=$back; install=$install; slots=$(q "$slots"); stack=$stack
+attach=$attach; token=$(q "$token"); profile=$(q "$profile")
+cmd=$(q "$cmd")
+# What the repo's profile (and the command) can read.
+mode=run; [ "\$stack" = 1 ] && mode=stack; [ "\$attach" = 1 ] && mode=attach
+export RX_MODE="\$mode" RX_BACK=$back RX_BOX=$(q "$box") RX_BOX_INDEX=$boxindex RX_STATE="\$rxd" RX_OS="\$(uname)" RX_CMD="\$cmd" RX_KEY="\$key"
+# rx_daemon <logfile> <command...>: a helper that outlives this run (a port
+# forwarder), in its own session, holding none of rx's locks or its stdin.
+rx_daemon() { local log="\$1"; shift; \$SETSID "\$@" </dev/null >"\$log" 2>&1 9>&- 3<&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- & }
+mkdir -p /tmp/rx
+exec 9>"/tmp/rx/\$key.lock"
+if [ "\$attach" = 1 ]; then
+  # The running --stack holds this checkout's lock: taking it means none runs.
+  if flock -n 9; then echo "rx: no rx --stack runs this checkout on this box, so there is nothing to attach to" >&2; exit 125; fi
+  exec 9>&-
+  cd "\$root"
+  # The stack's syncer applies each save within a second or two; give it up
+  # to 20 s to reach this snapshot, then apply it here.
+  for i in \$(seq 1 40); do [ "\$(cat /tmp/rx/\$key.stack-tree 2>/dev/null)" = "\$tree" ] && break; sleep 0.5; done
+  if [ "\$(cat /tmp/rx/\$key.stack-tree 2>/dev/null)" != "\$tree" ]; then
+    prev="\$(cat /tmp/rx/\$key.stack-tree)"
+    git read-tree --reset "\$prev" && git read-tree -u --reset "\$tree" && git reset -q && echo "\$tree" > "/tmp/rx/\$key.stack-tree"
+    echo "rx: applied this checkout's current state to the stack's copy" >&2
+  fi
+elif ! flock -n 9; then echo "rx: waiting for another rx run in \$root" >&2; flock 9; fi
+if [ "\$attach" = 1 ]; then :
+elif [ -e "\$root/.git" ]; then
+  cd "\$root"
+  git checkout -q --force --detach "\$sha"
+else
+  mkdir -p "\$(dirname "\$root")"
+  git --git-dir="\$bare" worktree prune
+  git --git-dir="\$bare" worktree add -q --detach "\$root" "\$sha"
+  cd "\$root"
+fi
+if [ "\$attach" != 1 ]; then
+git clean -fdq
+if [ "\$tree" != "\$(git rev-parse 'HEAD^{tree}')" ]; then
+  git read-tree -u --reset "\$tree"
+  git reset -q
+fi
+fi
+# The copies this box holds, for rx-gc.sh.
+grep -qxF -- "\$root" "\$rxd/roots" 2>/dev/null || printf '%s\\n' "\$root" >> "\$rxd/roots"
+# The repository's profile, from the snapshot itself.
+if [ -f "\$profile" ]; then . "./\$profile"; fi
+# A box-wide cap on heavy work: a run holds slots (RX_SLOTS on the box, default
+# 4) through its install and its command. A server test run takes 3: one run
+# of 4 vitest workers uses about 11 GB of the box's 22 GiB, so a test run and
+# a typecheck fit side by side, and anything more waits instead of being
+# killed. Slot i is held on fd 20+i, which the command never inherits.
+n="\${slots:-\${RX_SLOTS:-4}}"
+need=1
+if declare -F rx_slots >/dev/null; then need="\$(rx_slots "\$cmd")"; fi
+case "\$need" in ''|*[!0-9]*) need=1 ;; esac
+{ [ "\$stack" = 1 ] || [ "\$attach" = 1 ]; } && need=0
+[ "\$need" -gt "\$n" ] && need=\$n
+said=""
+got=""
+while [ "\$need" -gt 0 ]; do
+  taken=""; got=""
+  for i in \$(seq 1 "\$n"); do
+    fd=\$((20 + i))
+    eval "exec \$fd>/tmp/rx/slot-\$i.lock"
+    if flock -n "\$fd"; then
+      taken="\$taken \$fd"; [ -n "\$got" ] || got=\$i
+      [ \$(echo \$taken | wc -w) -ge "\$need" ] && break
+    else
+      eval "exec \$fd>&-"
+    fi
+  done
+  [ \$(echo \$taken | wc -w) -ge "\$need" ] && break
+  for fd in \$taken; do eval "exec \$fd>&-"; done
+  if [ -z "\$said" ]; then echo "rx: box busy (this run needs \$need of \$n slots); waiting" >&2; said=1; fi
+  sleep 1
+done
+if [ "\$stack" = 1 ]; then echo "\$tree" > "/tmp/rx/\$key.stack-tree"; fi
+# The Node the checkout pins (mise reads .tool-versions or mise.toml),
+# installed once per box with corepack's pnpm beside it: repos pin different
+# ones.
+nv="\$(mise current node 2>/dev/null | awk '{print \$1}' || true)"
+if [ -n "\$nv" ] && ! mise where "node@\$nv" >/dev/null 2>&1; then
+  ( flock 7; mise where "node@\$nv" >/dev/null 2>&1 || {
+      echo "rx: installing Node \$nv on this box (once)" >&2
+      mise install "node@\$nv" >&2 && mise exec "node@\$nv" -- corepack enable && mise reshim
+    } ) 7>/tmp/rx/mise.lock
+fi
+# That Node straight on PATH: every call through mise's shims starts a
+# process with a pool of threads of its own.
+if [ -n "\$nv" ] && nb="\$(mise where "node@\$nv" 2>/dev/null)" && [ -d "\$nb/bin" ]; then
+  export PATH="\$nb/bin:\$PATH"
+fi
+# Rust for checkouts that pin a toolchain (rust-toolchain.toml at the root or
+# one level down, as native/ has): rustup once per host (on a Linux box, on the
+# volume; on a Mac, its own ~/.cargo) and each pinned toolchain once, under a
+# lock, so two runs never install side by side.
+rustpin=""
+for f in rust-toolchain.toml */rust-toolchain.toml; do [ -f "\$f" ] && rustpin=1; done
+if [ -n "\$rustpin" ]; then
+  if [ "\$(uname)" = Linux ]; then
+    export RUSTUP_HOME="\$rxd/rustup" CARGO_HOME="\$rxd/cargo"
+    export PATH="\$CARGO_HOME/bin:\$PATH"
+    # Railway's 1000-process cap: cargo would start a rustc per CPU it sees (48).
+    export CARGO_BUILD_JOBS=8
+  else
+    export CARGO_HOME="\${CARGO_HOME:-\$HOME/.cargo}"
+    export PATH="\$CARGO_HOME/bin:\$PATH"
+  fi
+  # The install this script manages, not whatever rustup PATH finds: a box's
+  # mise may carry a dead rustup shim.
+  ( flock 7
+    [ -x "\$CARGO_HOME/bin/rustup" ] || {
+      echo "rx: installing rustup on this host (once)" >&2
+      curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none --no-modify-path >&2
+    }
+    for f in rust-toolchain.toml */rust-toolchain.toml; do
+      [ -f "\$f" ] || continue
+      ch="\$(sed -n 's/^channel *= *"\\(.*\\)"/\\1/p' "\$f")"
+      [ -n "\$ch" ] && ! rustup toolchain list 2>/dev/null | grep -q "^\$ch" || continue
+      echo "rx: installing Rust \$ch on this host (once)" >&2
+      ( cd "\$(dirname "\$f")" && rustup toolchain install >&2 )
+    done
+  ) 7>/tmp/rx/rustup.lock
+fi
+[ "\$stack" = 1 ] && export PATH="\$PATH:\$rxd/bin"
+# A QA command's browser: Playwright's own builds for each version this
+# checkout carries, installed once per host (Chrome itself is installed apart).
+if [ "\$attach" = 1 ]; then
+  for cli in node_modules/.pnpm/playwright-core@*/node_modules/playwright-core/cli.js; do
+    [ -f "\$cli" ] || continue
+    v="\${cli#node_modules/.pnpm/}"; v="\${v%%/*}"
+    [ -e "/tmp/rx/pw-\$v.ok" ] && continue
+    ( flock 7; [ -e "/tmp/rx/pw-\$v.ok" ] || {
+        echo "rx: installing Playwright's browsers for \$v on this host (once)" >&2
+        deps=""; [ "\$(uname)" = Linux ] && deps=--with-deps
+        node "\$cli" install \$deps chromium chromium-headless-shell >/dev/null 2>&1 && touch "/tmp/rx/pw-\$v.ok"
+      } ) 7>/tmp/rx/pw.lock
+  done
+fi
+if [ "\$install" = 1 ] && [ "\$attach" != 1 ] && [ -f pnpm-lock.yaml ]; then
+  h="\$(sha1 pnpm-lock.yaml | cut -c1-40)"
+  if [ "\$(cat node_modules/.rx-lock 2>/dev/null || true)" != "\$h" ]; then
+    echo "rx: installing dependencies (pnpm-lock.yaml changed)" >&2
+    # The store sits on the same volume as the checkouts so installs hardlink.
+    CI=1 pnpm install --frozen-lockfile --store-dir \$rxd/pnpm-store >&2
+    echo "\$h" > node_modules/.rx-lock
+  fi
+fi
+snap() {
+  cp "\$(git rev-parse --git-dir)/index" "/tmp/rx/\$key.idx"
+  GIT_INDEX_FILE="/tmp/rx/\$key.idx" git add -A
+  GIT_INDEX_FILE="/tmp/rx/\$key.idx" git write-tree
+}
+if declare -F rx_before >/dev/null; then rx_before; fi
+if [ "\$back" = 1 ]; then t0="\$(snap)"; fi
+# What the command writes in the --with directories goes back: anything newer.
+[ "\$attach" = 1 ] && touch "/tmp/rx/attach-\$token.stamp"
+echo "rx: ready" >&2
+set +e
+\$SETSID bash -c "\$cmd" </dev/null 9>&- 3<&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- &
+pid=\$!
+( read -r _ <&3 || true; kill -TERM -- -\$pid ) >/dev/null 2>&1 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- &
+watch=\$!
+wait \$pid
+rc=\$?
+ran=1
+kill \$watch 2>/dev/null
+# Whatever the command left in its process group goes with it.
+kill -TERM -- -\$pid 2>/dev/null
+set -e
+if [ "\$back" = 1 ]; then
+  t1="\$(snap)"
+  git diff --binary "\$t0" "\$t1" > "/tmp/rx/\$key.patch"
+  rm -f "/tmp/rx/\$key.idx"
+fi
+exit \$rc
+EOF
+)"
+# Sent as a file in the setup upload below, not on the ssh command line: a
+# shared connection passes the command through a socket message macOS caps
+# ("mm_send_fd: Message too long").
+printf '%s' "$remote_script" > "$tmp/run.sh"
+
+# When ssh's own check finds no shared connection, drop control sockets whose
+# master died (bin/rx-sockets.py), so this run starts a new shared one.
+if ! "$SSH" -O check "$box" >/dev/null 2>&1; then
+  python3 "$RX_HOME/bin/rx-sockets.py" "${RX_SOCK_DIR:-/tmp/rx-$(id -u)}" 2>/dev/null || true
+fi
+
+# The first call also proves the shared SSH connection reaches a live box: a
+# connection opened before a redeploy stays up but talks to the removed
+# container and returns nothing. Then drop it and connect again, once.
+# It also installs, sent on stdin as a tar, rx's own box helpers.
+init="$rpath; [ -d '$bare' ] || { mkdir -p '$(dirname "$bare")' && git init -q --bare '$bare'; }; mkdir -p $rxd/bin && in=\$(mktemp -d $rxd/in.XXXXXX) && tar -xf - -C \$in && mv -f \$in/rx-gc.sh $rxd/bin/rx-gc.sh && mv -f \$in/rx-setsid $rxd/bin/rx-setsid && mkdir -p /tmp/rx && mv -f \$in/run.sh /tmp/rx/run-$token.sh && rm -rf \$in; echo rx-ok"
+# BSD tar (macOS) needs these flags to leave Apple metadata out; GNU tar has none.
+if tar --version 2>/dev/null | grep -q bsdtar; then tarflags=(--no-xattrs --no-mac-metadata); else tarflags=(); fi
+payload() { COPYFILE_DISABLE=1 tar "${tarflags[@]}" -cf - -C "$RX_HOME/box" rx-gc.sh rx-setsid -C "$tmp" run.sh; }
+if [ "$(payload | "$SSH" "$box" "$init" 2>/dev/null)" != "rx-ok" ]; then
+  "$SSH" -O exit "$box" >/dev/null 2>&1 || true
+  if [ "$(payload | "$SSH" "$box" "$init")" != "rx-ok" ]; then
+    echo "rx: can't reach $box" >&2
+    exit 255
+  fi
+fi
+# At most every 15 minutes per box: drop its copies of worktrees this Mac no
+# longer has, and least recently used copies when its disk runs low
+# (box/rx-gc.sh), in the background there. The QA boxes are VMs with a 25 GB
+# disk and no volume, so a few new checkouts can fill one within the hour.
+stamp="$RX_CONFIG_DIR/state/gc-$box"
+if [ -z "$(find "$stamp" -mmin -15 2>/dev/null)" ]; then
+  touch "$stamp"
+  # Every checkout rx has run from that still exists here.
+  while IFS= read -r d; do [ -d "$d" ] && printf '%s\n' "$d"; done < "$RX_CONFIG_DIR/state/roots" > "$tmp/keep"
+  cp "$tmp/keep" "$RX_CONFIG_DIR/state/roots"
+  "$SSH" "$box" "$rpath; mkdir -p /tmp/rx && cat > /tmp/rx/gc-keep.txt && { nohup bash $rxd/bin/rx-gc.sh /tmp/rx/gc-keep.txt '$rprefix' '$rxd' > /tmp/rx/gc.log 2>&1 < /dev/null & }" < "$tmp/keep" || true
+fi
+GIT_SSH_COMMAND="$SSH" git -C "$root" push -q --no-verify --force "$box:$bare" \
+  "$sha:refs/rx/$key" "${tree}:refs/rx/$key-tree"
+
+
+# Keep the session's stdin open, with no data, for as long as rx lives.
+mkfifo "$tmp/stdin"
+sleep 2147483647 > "$tmp/stdin" &
+keeper=$!
+
+printf 'rx: %s, %s + %s changed file(s), sent in %.1fs\n' "$box" "${sha:0:9}" "$changed" \
+  "$(echo "$(now) - $t_start" | bc)" >&2
+# The box applies a newer snapshot to the running stack's checkout: only the
+# files that differ from the last one are written, so watchers see real edits.
+apply_script() { # apply_script <tree>
+  printf 'cd %q && prev="$(cat /tmp/rx/%s.stack-tree)" && git read-tree --reset "$prev" && git read-tree -u --reset %s && git reset -q && echo %s > /tmp/rx/%s.stack-tree && n="$(git diff --name-only "$prev" %s | wc -l)" && echo "rx: synced $n file(s)" >&2 && { git diff --quiet "$prev" %s -- pnpm-lock.yaml || echo "rx: pnpm-lock.yaml changed; restart the stack to install it" >&2; }' \
+    "$rroot" "$key" "$1" "$1" "$key" "$1" "$1"
+}
+sync_loop() {
+  local cur="$tree" new
+  local -a paths=()
+  # The scratch index of this run's snapshot, kept warm between saves: each
+  # save adds only the paths the watcher saw change, not the whole checkout.
+  cp "$tmp/index" "$tmp/sync-index" 2>/dev/null || cp "$gitdir/index" "$tmp/sync-index"
+  node "$RX_HOME/bin/rx-watch.mjs" "$root" | while IFS= read -r line; do
+    if [ -n "$line" ]; then paths+=("$line"); continue; fi
+    [ ${#paths[@]} -gt 0 ] || continue
+    # An ignored path makes a targeted add fail; then add everything instead.
+    GIT_INDEX_FILE="$tmp/sync-index" git -C "$root" add -A -- "${paths[@]}" 2>/dev/null \
+      || GIT_INDEX_FILE="$tmp/sync-index" git -C "$root" add -A 2>/dev/null || { paths=(); continue; }
+    paths=()
+    new="$(GIT_INDEX_FILE="$tmp/sync-index" git -C "$root" write-tree)" || continue
+    [ "$new" = "$cur" ] && continue
+    GIT_SSH_COMMAND="$SSH" git -C "$root" push -q --no-verify --force "$box:$bare" "${new}:refs/rx/$key-tree" || continue
+    "$SSH" "$box" "$(apply_script "$new")" && cur="$new"
+  done
+}
+# --attach: each --with directory goes to the same path on the box first.
+if [ "$attach" = 1 ] && [ ${#withs[@]} -gt 0 ]; then
+  for dir in $(printf '%s\n' "${withs[@]}" | sort -u); do
+    kb="$(du -sk "$dir" | cut -f1)"
+    if [ "$kb" -gt 307200 ]; then echo "rx: $dir holds $((kb / 1024)) MB, more than --attach sends (300 MB)" >&2; exit 2; fi
+    COPYFILE_DISABLE=1 tar "${tarflags[@]}" --exclude node_modules --exclude .git -cf - -C "$dir" . \
+      | "$SSH" "$box" "mkdir -p $(q "$dir") && tar -xf - -C $(q "$dir")"
+  done
+  printf 'rx: sent %s folder(s) the command uses\n' "$(printf '%s\n' "${withs[@]}" | sort -u | wc -l | tr -d ' ')" >&2
+fi
+set +e
+if [ "$stack" = 1 ]; then
+  "$SSH" "$box" "$rpath bash /tmp/rx/run-$token.sh" < "$tmp/stdin" &
+  session=$!
+  sync_loop &
+  syncer=$!
+  wait "$session"
+  rc=$?
+  pkill -P "$syncer" 2>/dev/null; kill "$syncer" 2>/dev/null
+else
+  "$SSH" "$box" "$rpath bash /tmp/rx/run-$token.sh" < "$tmp/stdin"
+  rc=$?
+fi
+set -e
+
+if [ "$attach" = 1 ] && [ "$rc" -ne 255 ] && [ ${#withs[@]} -gt 0 ]; then
+  for dir in $(printf '%s\n' "${withs[@]}" | sort -u); do
+    "$SSH" "$box" "cd $(q "$dir") && if [ -e /tmp/rx/attach-$token.stamp ]; then find . -type f -newer /tmp/rx/attach-$token.stamp ! -path '*/node_modules/*' -print0 | COPYFILE_DISABLE=1 tar --null -T - -cf -; else tar -cf - -T /dev/null; fi" \
+      | tar -xf - -C "$dir" || echo "rx: could not bring back what the command wrote in $dir" >&2
+  done
+  "$SSH" "$box" "rm -f /tmp/rx/attach-$token.stamp" || true
+fi
+if [ "$back" = 1 ] && [ "$rc" -ne 255 ]; then
+  "$SSH" "$box" "cat /tmp/rx/$key.patch" > "$tmp/back.patch"
+  if [ -s "$tmp/back.patch" ]; then
+    n="$(git -C "$root" apply --numstat "$tmp/back.patch" | wc -l | tr -d ' ')"
+    if git -C "$root" apply --whitespace=nowarn "$tmp/back.patch"; then
+      echo "rx: applied $n changed file(s) from the box" >&2
+    else
+      kept="$RX_CONFIG_DIR/state/back-$key.patch"
+      cp "$tmp/back.patch" "$kept"
+      echo "rx: files changed here since the snapshot, so nothing was applied. Patch kept at $kept" >&2
+      [ "$rc" -eq 0 ] && rc=1
+    fi
+  else
+    echo "rx: the command changed no files" >&2
+  fi
+fi
+exit "$rc"
