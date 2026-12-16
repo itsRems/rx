@@ -35,6 +35,8 @@ class Hook(unittest.TestCase):
             "pnpm turbo run typecheck --filter=web",
             "cargo test -p core",
             "FOO=1 cargo build",
+            "cd packages/x && go test ./...",
+            "bazel build //packages/rwhoami/...",
             "echo start; pnpm test",
         ]:
             with self.subTest(cmd=cmd):

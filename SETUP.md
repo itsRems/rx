@@ -134,7 +134,7 @@ the boxes. A run that exits 125 never started on the box; read its message.
 }
 ```
 
-It catches `vitest`, `pnpm test`, `tsc`, `turbo run typecheck` and `cargo build`/`test` by default. To change the list, put one regular expression per line in `~/.config/rx/heavy`. `RX_LOCAL=1 <command>` runs one here on purpose.
+It catches `vitest`, `pnpm test`, `tsc`, `turbo run typecheck`, `cargo build`/`test`, `go build`/`test`/`vet` and `bazel build`/`test` by default. To change the list, put one regular expression per line in `~/.config/rx/heavy`. `RX_LOCAL=1 <command>` runs one here on purpose.
 
 ### 7. Repo extras (optional)
 

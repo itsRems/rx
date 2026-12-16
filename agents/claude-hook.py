@@ -27,6 +27,8 @@ DEFAULT_HEAVY = [
     r"\btsc\b",
     r"\bturbo run typecheck\b",
     r"\bcargo (build|test)\b",
+    r"\bgo (build|test|vet)\b",
+    r"\bbazel (build|test)\b",
 ]
 SEPARATORS = {"&&", "||", ";", "|", "&", "|&", ";;", "\n"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
