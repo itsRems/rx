@@ -486,8 +486,8 @@ mkfifo "$tmp/stdin"
 sleep 2147483647 > "$tmp/stdin" &
 keeper=$!
 
-printf 'rx: %s, %s + %s changed file(s), sent in %.1fs\n' "$box" "${sha:0:9}" "$changed" \
-  "$(echo "$(now) - $t_start" | bc)" >&2
+printf 'rx: %s, %s + %s changed file(s), sent in %ss\n' "$box" "${sha:0:9}" "$changed" \
+  "$(awk -v a="$t_start" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }')" >&2
 # The box applies a newer snapshot to the running stack's checkout: only the
 # files that differ from the last one are written, so watchers see real edits.
 apply_script() { # apply_script <tree>

@@ -29,7 +29,7 @@ a Railway token or any other credential: code only moves over SSH from the lapto
 curl -fsSL https://raw.githubusercontent.com/itsRems/rx/main/install.sh | bash
 ```
 
-This needs `git`, `ssh`, `node` (20 or newer) and `python3`. Check that `rx` is on PATH; it installs to `~/.local/bin`.
+This needs `git`, `ssh`, `node` (20 or newer), `python3`, and bash 4 or newer first on PATH. macOS ships bash 3.2, so run `brew install bash` there first. Check that `rx` is on PATH; it installs to `~/.local/bin`.
 
 ### 2. Make the box
 

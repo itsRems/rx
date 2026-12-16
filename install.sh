@@ -8,6 +8,12 @@ cfg="${RX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rx}"
 for t in git ssh node python3; do
   command -v "$t" >/dev/null || { echo "rx: needs $t on this machine" >&2; exit 1; }
 done
+# rx needs bash 4 or newer first on PATH (macOS ships 3.2: brew install bash).
+v="$(bash -c 'echo "${BASH_VERSINFO[0]}"')"
+if [ "${v:-0}" -lt 4 ]; then
+  echo "rx: needs bash 4+ first on PATH (found $(bash --version | head -1)); on macOS: brew install bash" >&2
+  exit 1
+fi
 if [ -d "$dir/.git" ]; then
   git -C "$dir" pull -q --ff-only
 else
