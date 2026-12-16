@@ -17,7 +17,7 @@ RUN ok=0; for i in 1 2 3; do \
       sleep 20; \
     done; [ "$ok" = 1 ] && rm -rf /var/lib/apt/lists/*
 
-# Node and pnpm the same way the Mac gets them: mise + corepack.
+# Node and pnpm the same way a laptop gets them: mise + corepack.
 RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
  && mise use -g node@22.23.4 \
  && mise exec node@22.23.4 -- corepack enable \

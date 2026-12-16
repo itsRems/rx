@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// mux-fwd.mjs: the host's end of rx-ports' ssh mux. Every connection the Mac
+// mux-fwd.mjs: the host's end of rx-ports' ssh mux. Every connection the laptop
 // forwards travels in this one ssh session, framed on stdin and stdout, because
 // Railway's ssh gateway refuses a channel per connection ("open failed:
 // resource shortage: too many forwards", 12-14: a QA stack's front door gets
 // tens of connections at once). Frames: type (1 byte), stream id (4), payload
 // length (4), payload. OPEN carries the port (2 bytes) to reach on 127.0.0.1
 // here; DATA bytes; END a half close; CLOSE the stream's end. It exits when
-// stdin ends, so the forward ends with the Mac's side.
+// stdin ends, so the forward ends with the laptop's side.
 import net from "node:net";
 
 const OPEN = 1;

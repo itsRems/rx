@@ -162,7 +162,7 @@ key="$(printf '%s' "$root" | sha1 | cut -c1-12)"
 [ -f "$RX_CONFIG_DIR/repos/$repo.sh" ] && . "$RX_CONFIG_DIR/repos/$repo.sh"
 profile="${RX_PROFILE:-.rx/profile.sh}"
 if [ "$mac" = 1 ] && { [ "$stack" = 1 ] || [ "$attach" = 1 ]; }; then echo "rx: --mac mixes with neither --stack nor --attach" >&2; exit 2; fi
-# --mac: the first Mac runner with a free slot, else this Mac. A runner that
+# --mac: the first Mac runner with a free slot, else this machine. A runner that
 # doesn't answer within a few seconds counts as busy.
 if [ "$mac" = 1 ] && [ -z "$box" ]; then
   for h in ${RX_MACS:-}; do
@@ -171,7 +171,7 @@ if [ "$mac" = 1 ] && [ -z "$box" ]; then
     if [ "$free" -gt 0 ]; then box="$h"; break; fi
   done
   if [ -z "$box" ]; then
-    echo "rx: no Mac runner has a free slot; running on this Mac" >&2
+    if [ -n "${RX_MACS:-}" ]; then echo "rx: no Mac runner has a free slot; running here" >&2; else echo "rx: no Mac runners (RX_MACS); running here" >&2; fi
     cd "$root"
     exec bash -c "$cmd"
   fi
@@ -233,7 +233,7 @@ q() { printf '%q' "$1"; }
 # The remote half is one SSH session, so its lock on this checkout lasts
 # exactly as long as the session. The command runs in its own process group,
 # and a watcher kills that group when the session's stdin closes: when this
-# Mac-side rx exits or is interrupted, nothing keeps running on the box.
+# local rx exits or is interrupted, nothing keeps running on the box.
 token="$key-$$-$RANDOM"
 remote_script="$(cat <<EOF
 set -e
@@ -465,7 +465,7 @@ if [ "$(payload | "$SSH" "$box" "$init" 2>/dev/null)" != "rx-ok" ]; then
     exit 255
   fi
 fi
-# At most every 15 minutes per box: drop its copies of worktrees this Mac no
+# At most every 15 minutes per box: drop its copies of checkouts this machine no
 # longer has, and least recently used copies when its disk runs low
 # (box/rx-gc.sh), in the background there. The QA boxes are VMs with a 25 GB
 # disk and no volume, so a few new checkouts can fill one within the hour.

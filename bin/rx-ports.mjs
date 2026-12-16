@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // rx-ports.mjs <host> <port,port,...> [--offset N]
-// Makes a remote stack's ports reachable on this Mac's 127.0.0.1, for the
+// Makes a remote stack's ports reachable on this machine's 127.0.0.1, for the
 // launcher's remote-ports process (remote.json "forward"). When hosts.json
 // gives the host a home-network address and it answers, the data goes
 // straight there over TLS that both ends authenticate (~/.config/rx-tls: this
