@@ -88,7 +88,7 @@ else
   fi
 fi
 
-say "waiting for $name to deploy (a first build takes a few minutes)"
+say "waiting for $name to deploy (a first build takes 4 to 12 minutes)"
 status=""
 for _ in $(seq 1 90); do
   status="$(railway service status --service "$name" 2>&1 || true)"

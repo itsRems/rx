@@ -61,7 +61,7 @@ rx box add box-1
 This one command:
 1. makes `~/.ssh/id_ed25519_rx` if it's missing and registers it with Railway, once;
 2. creates the service `box-1` from rx's image, with a volume at the first `RX_ROOTS` folder;
-3. waits for the deploy, which takes a few minutes the first time;
+3. waits for the deploy: the first build takes 4 to 12 minutes, depending on how busy Railway's builders are;
 4. writes the SSH config for `rx-box-1` into `~/.config/rx/ssh_config`;
 5. adds `rx-box-1` to `RX_BOXES`.
 
