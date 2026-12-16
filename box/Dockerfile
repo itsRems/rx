@@ -9,11 +9,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MISE_YES=1 \
     PATH=/opt/mise/shims:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      ca-certificates curl git rsync build-essential python3 unzip xz-utils \
-      jq procps less tini util-linux perl \
- && rm -rf /var/lib/apt/lists/*
+# Ubuntu's mirrors sometimes 404 a package mid-sync: retry the whole step.
+RUN ok=0; for i in 1 2 3; do \
+      if apt-get update && apt-get install -y --no-install-recommends \
+           ca-certificates curl git rsync build-essential python3 unzip xz-utils \
+           jq procps less tini util-linux perl; then ok=1; break; fi; \
+      sleep 20; \
+    done; [ "$ok" = 1 ] && rm -rf /var/lib/apt/lists/*
 
 # Node and pnpm the same way the Mac gets them: mise + corepack.
 RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \

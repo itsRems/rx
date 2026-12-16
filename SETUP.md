@@ -40,12 +40,13 @@ Use a workspace on a plan that allows 24 vCPU / 24 GB services (Railway Pro). If
 ```sh
 mkdir -p ~/.config/rx/railway && cd ~/.config/rx/railway
 railway init --name rx --workspace "<workspace name or id>"
-railway add --service box-1 --repo itsRems/rx --branch main \
+railway add --service box-1 --repo itsRems/rx --branch box \
   --variables RAILWAY_DOCKERFILE_PATH=box/Dockerfile
 railway service link box-1
 railway volume add --mount-path "<their code folder, absolute, e.g. /Users/sam/Dev>"
 ```
 
+- **Branch:** the `box` branch only moves when the box image changes, so new rx releases never restart your box mid-run.
 - **Mount path:** use the same absolute path as on the laptop. Boxes mirror each checkout at the path it has locally, and the volume keeps dependency caches warm across redeploys.
 - **Region:** `railway scale --service box-1 <nearest region>=1` adds a region and keeps the default. Set the default region to `=0` in the same command if it differs.
 - **Sizing:** leave it alone. On Pro a service can use up to 24 vCPU and 24 GB.
