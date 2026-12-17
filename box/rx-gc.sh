@@ -15,8 +15,8 @@
 #    checkout counts as gone only when the keep list was written after the
 #    copy's last use, since a newer checkout may not be in it yet.
 # 2. Below `min` GB free, it frees space until `target` GB, least recently
-#    used first: build output in idle copies (each profile folder of a cargo
-#    target/, the one holding a CACHEDIR.TAG; anything else in target/ stays;
+#    used first: build output in idle copies (each profile folder cargo built
+#    in a target dir, such as target/debug; anything else in target/ stays;
 #    and Xcode DerivedData folders), then whole copies of gone checkouts, then
 #    whole idle copies.
 # A whole copy goes only when it holds nothing your machine might lack: no
@@ -246,14 +246,20 @@ else
 fi
 
 # The build output in a copy: each profile folder (debug, release, a target
-# triple's debug) of a cargo target/ (it holds a CACHEDIR.TAG), and Xcode
-# DerivedData folders a build put inside the checkout.
+# triple's debug) of a cargo target dir, which is the one cargo locks while
+# it builds (.cargo-lock; older cargo also keeps a .fingerprint there), and
+# Xcode DerivedData folders a build put inside the checkout. A target dir is
+# one holding a CACHEDIR.TAG, or named target.
 outputs() {
   local t
-  find "$1" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -name CACHEDIR.TAG -print 2>/dev/null \
-    | while IFS= read -r t; do
-      find "${t%/CACHEDIR.TAG}" -mindepth 2 -maxdepth 3 -type d -name .fingerprint 2>/dev/null | sed 's:/\.fingerprint$::'
-    done
+  {
+    find "$1" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -name CACHEDIR.TAG -print 2>/dev/null \
+      | sed 's:/CACHEDIR.TAG$::'
+    find "$1" -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o -type d -name target -print -prune 2>/dev/null
+  } | sort -u | while IFS= read -r t; do
+      find "$t" -mindepth 2 -maxdepth 3 \( -name .cargo-lock -o -name .fingerprint \) 2>/dev/null \
+        | sed 's:/[^/]*$::'
+    done | sort -u
   find "$1" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o -type d -name DerivedData -print -prune 2>/dev/null
 }
 # Why a copy can't be touched now, if it can't.
@@ -267,7 +273,7 @@ busy() {
   if [ $(( now - last )) -lt $(( recent * 60 )) ]; then echo "used in the last ${recent}m"; return 0; fi
   if [ -n "$(find "$d" -maxdepth 1 -mmin "-$recent" -print -quit 2>/dev/null)" ]; then echo "written in the last ${recent}m"; return 0; fi
   while IFS= read -r o; do
-    if [ -n "$(find "$o" -maxdepth 2 -mmin "-$recent" -print -quit 2>/dev/null)" ]; then echo "built in the last ${recent}m"; return 0; fi
+    if [ -n "$(find "$o" -maxdepth 3 -mmin "-$recent" -print -quit 2>/dev/null)" ]; then echo "built in the last ${recent}m"; return 0; fi
   done < <(outputs "$d")
   return 1
 }

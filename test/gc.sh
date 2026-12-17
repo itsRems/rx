@@ -70,10 +70,15 @@ for c in $cases; do
   sha="$pushed"; [ "$c" = gone-unpushed ] && sha="$local_only"
   g --git-dir="$state/proj.git" worktree add -q --detach "$d" "$sha" 2>/dev/null
   t="$d/native/target"
-  mkdir -p "$t/debug/.fingerprint" "$t/debug/deps" "$t/webrtc"
-  : > "$t/CACHEDIR.TAG"
+  mkdir -p "$t/debug/deps" "$t/webrtc"
+  # Cargo tags a target dir it made (a pre-made one stays untagged).
+  [ "$c" = idle ] || : > "$t/CACHEDIR.TAG"
   echo lib > "$t/webrtc/libwebrtc.a"
   echo obj > "$t/debug/deps/libx.rlib"
+  # Cargo's own layout: a lock in each profile folder (since 1.9x, its
+  # fingerprints live under build/), and a .fingerprint there before.
+  : > "$t/debug/.cargo-lock"
+  case "$c" in idle|gone-dirty) mkdir -p "$t/debug/.fingerprint"; rm -f "$t/debug/.cargo-lock" ;; esac
   # target/ is build output a repo ignores.
   printf 'native/target/\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
   find "$d" -exec touch -t "$old" {} + 2>/dev/null
