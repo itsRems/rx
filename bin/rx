@@ -96,7 +96,8 @@ case "${1:-}" in
     echo "roots: $roots"
     [ -n "$boxes" ] || { echo "  RX_BOXES is empty: no box to run on"; rc=1; }
     for h in $boxes ${RX_MACS:-}; do
-      out="$("$SSH" -o ConnectTimeout=8 "$h" 'mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || sysctl -n hw.memsize 2>/dev/null); cpu=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || sysctl -n hw.ncpu); pids=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo -); echo "$(uname -sm), cpu=$cpu mem=$mem pids=$pids, disk free $(df -Pk / | awk "NR==2{print int(\$4/1048576)}") GB, $(command -v git >/dev/null && echo git) $(command -v flock >/dev/null && echo flock) $(command -v mise >/dev/null && echo mise)"' 2>&1)" \
+      # A Mac runner's non-interactive shell has no Homebrew on PATH (flock, mise).
+      out="$("$SSH" -o ConnectTimeout=8 "$h" 'PATH=/opt/homebrew/bin:$PATH; mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || sysctl -n hw.memsize 2>/dev/null); cpu=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || sysctl -n hw.ncpu); pids=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo -); echo "$(uname -sm), cpu=$cpu mem=$mem pids=$pids, disk free $(df -Pk / | awk "NR==2{print int(\$4/1048576)}") GB, $(command -v git >/dev/null && echo git) $(command -v flock >/dev/null && echo flock) $(command -v mise >/dev/null && echo mise)"' 2>&1)" \
         && echo "  $h: $out" || { echo "  $h: UNREACHABLE: $(echo "$out" | tail -1)"; rc=1; }
     done
     exit "$rc" ;;
@@ -442,6 +443,17 @@ if [ "\$install" = 1 ] && [ "\$attach" != 1 ] && [ -f pnpm-lock.yaml ]; then
     # The store sits on the same volume as the checkouts so installs hardlink.
     CI=1 pnpm install --frozen-lockfile --store-dir \$rxd/pnpm-store >&2 3<&- 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&-
     echo "\$h" > node_modules/.rx-lock
+  fi
+fi
+# Any pnpm the command runs uses the same store: one pointed elsewhere finds
+# node_modules from another store and stops to ask before removing it, which
+# fails without a TTY. A launcher can drop the environment before it calls
+# pnpm (Station's does), so a box rx owns (no path prefix) also gets the store
+# in pnpm's own config; a host with a prefix is someone's machine, left alone.
+if [ -f pnpm-lock.yaml ]; then
+  export npm_config_store_dir="\$rxd/pnpm-store"
+  if [ -z $(q "$rprefix") ] && ! grep -qxF "store-dir=\$rxd/pnpm-store" "\${XDG_CONFIG_HOME:-\$HOME/.config}/pnpm/rc" 2>/dev/null; then
+    pnpm config set --location global store-dir "\$rxd/pnpm-store" >/dev/null 2>&1 || true
   fi
 fi
 snap() {
