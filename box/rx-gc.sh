@@ -17,8 +17,8 @@
 # 2. Below `min` GB free, it frees space until `target` GB, least recently
 #    used first: build output in idle copies (each profile folder cargo built
 #    in a target dir, such as target/debug; anything else in target/ stays;
-#    and Xcode DerivedData folders), then whole copies of gone checkouts, then
-#    whole idle copies.
+#    Xcode DerivedData folders; on Linux, node_modules git ignores), then
+#    whole copies of gone checkouts, then whole idle copies.
 # A whole copy goes only when it holds nothing your machine might lack: no
 # uncommitted changes, no untracked files, and a commit that is on a remote.
 # Otherwise only its build output can go. It never touches a copy an rx run
@@ -262,6 +262,20 @@ outputs() {
     done | sort -u
   find "$1" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o -type d -name DerivedData -print -prune 2>/dev/null
 }
+# Installed dependencies, on a Linux box: each node_modules git ignores and
+# tracks nothing in. The next run installs them again from the lockfile (its
+# .rx-lock goes with them). On a Mac they're clones of the store and free
+# next to nothing.
+deps() {
+  local m r
+  [ "$(uname)" = Linux ] || return 0
+  find "$1" -maxdepth 4 -name .git -prune -o -type d -name node_modules -print -prune 2>/dev/null \
+    | while IFS= read -r m; do
+      r="${m#"$1"/}"
+      git -C "$1" check-ignore -q -- "$r" 2>/dev/null || continue
+      [ -z "$(git -C "$1" ls-files -- "$r" 2>/dev/null | head -1)" ] && printf '%s\n' "$m"
+    done
+}
 # Why a copy can't be touched now, if it can't.
 busy() {
   local d="$1" lock="$2" o last="$now"
@@ -349,6 +363,13 @@ copies | while IFS= read -r d; do
   if [ "$keep_t" -gt "$last" ] && ! present "${d#"$prefix"}" >/dev/null; then g=1; fi
   printf '%s %s %s\n' "$last" "$g" "$d"
 done | sort -n > "$tmpd/list"
+# Which copies are in use, as they were when this run started: what it
+# removes itself (a node_modules, say) must not read as someone's work.
+: > "$tmpd/busy"
+while read -r _ _ d; do
+  if b="$(busy "$d" "/tmp/rx/$(keyof "$d").lock")"; then printf '%s\t%s\n' "$d" "$b" >> "$tmpd/busy"; fi
+done < "$tmpd/list"
+in_use() { awk -F'\t' -v p="$1" '$1 == p { print $2; f = 1; exit } END { exit !f }' "$tmpd/busy"; }
 
 # A dry run first shows every copy as it finds it.
 if [ "$dry" = 1 ]; then
@@ -358,10 +379,10 @@ if [ "$dry" = 1 ]; then
     elif [ -n "$there" ] && [ "$there" != there ]; then where="on your machine: $there"
     elif [ -n "$there" ]; then where="on your machine"
     else where="not in the keep list"; fi
-    b="$(busy "$d" "/tmp/rx/$(keyof "$d").lock")" || b=""
+    b="$(in_use "$d")" || b=""
     u="$(unsafe "$d")" || u=""
     okb=0
-    while IFS= read -r o; do okb=$(( okb + $(kb_of "$o") )); done < <(outputs "$d")
+    while IFS= read -r o; do okb=$(( okb + $(kb_of "$o") )); done < <(outputs "$d"; deps "$d")
     say "copy $d: last used $(ago "$last") ago; $where$([ "$okb" -gt 0 ] && echo "; build output $(gb "$okb") GB")${b:+; untouchable now: $b}${u:+; whole copy protected: $u}"
   done < "$tmpd/list"
 fi
@@ -374,7 +395,7 @@ while read -r last g d; do
   else continue; fi
   removed "$d" && continue
   lock="/tmp/rx/$(keyof "$d").lock"
-  if b="$(busy "$d" "$lock")"; then say "kept $d ($why, but $b)"; continue; fi
+  if b="$(in_use "$d")"; then say "kept $d ($why, but $b)"; continue; fi
   drop "$d" "$why" loud
 done < "$tmpd/list"
 
@@ -387,13 +408,13 @@ if [ "$(freed_now)" -lt "$min_kb" ]; then
       removed "$d" && continue
       [ "$pass" = gone ] && [ "$g" != 1 ] && continue
       lock="/tmp/rx/$(keyof "$d").lock"
-      busy "$d" "$lock" >/dev/null && continue
+      in_use "$d" >/dev/null && continue
       case "$pass" in
         outputs)
           while IFS= read -r o; do
             [ "$(freed_now)" -ge "$target_kb" ] && break
             remove "$d" "$o" "build output, copy last used $(ago "$last") ago"
-          done < <(outputs "$d") ;;
+          done < <(outputs "$d"; deps "$d") ;;
         gone) drop "$d" "disk below the floor; gone from your machine, last used $(ago "$last") ago" ;;
         idle) drop "$d" "disk below the floor; last used $(ago "$last") ago" ;;
       esac
