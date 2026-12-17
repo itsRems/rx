@@ -217,7 +217,7 @@ keeper=""
 syncer=""
 cleanup() {
   if [ -n "$syncer" ]; then pkill -P "$syncer" 2>/dev/null || true; kill "$syncer" 2>/dev/null || true; fi
-  if [ -n "$keeper" ]; then kill "$keeper" 2>/dev/null || true; fi
+  if [ -n "$keeper" ]; then pkill -P "$keeper" 2>/dev/null || true; kill "$keeper" 2>/dev/null || true; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -235,13 +235,19 @@ q() { printf '%q' "$1"; }
 
 # The remote half is one SSH session, so its lock on this checkout lasts
 # exactly as long as the session. The command runs in its own process group,
-# and a watcher kills that group when the session's stdin closes: when this
-# local rx exits or is interrupted, nothing keeps running on the box.
+# and a watcher kills that group when the session's stdin closes or its
+# heartbeat stops (a line every 15 s from this rx; 2 minutes without one):
+# when this local rx exits, is killed, or its machine sleeps or drops off the
+# network, nothing keeps running on the box. The heartbeat is what reaches a
+# Railway box: its ssh gateway doesn't always pass a closed connection on.
 token="$key-$$-$RANDOM"
 remote_script="$(cat <<EOF
 set -e
 rm -f /tmp/rx/run-$token.sh
 exec 3<&0
+# Only the watcher reads the session's stdin: nothing before it (an install,
+# the profile's hooks) may eat the heartbeat.
+exec 0</dev/null
 # A run whose command never started (a full box, a failed checkout) must
 # never read as a pass: it exits 125 whatever went wrong before it.
 ran=0
@@ -469,7 +475,7 @@ echo "rx: ready" >&2
 set +e
 \$SETSID bash -c "\$cmd" </dev/null 9>&- 3<&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- &
 pid=\$!
-( read -r _ <&3 || true; kill -TERM -- -\$pid ) >/dev/null 2>&1 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- &
+( while read -r -t 120 _ <&3; do :; done; kill -TERM -- -\$pid ) >/dev/null 2>&1 9>&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- &
 watch=\$!
 wait \$pid
 rc=\$?
@@ -528,9 +534,11 @@ GIT_SSH_COMMAND="$SSH" git -C "$root" push -q --no-verify --force "$box:$bare" \
   "$sha:refs/rx/$key" "${tree}:refs/rx/$key-tree"
 
 
-# Keep the session's stdin open, with no data, for as long as rx lives.
+# Keep the session's stdin open for as long as rx lives, with a line every 15 s:
+# the box ends the command when the lines stop, so a stop the box never hears
+# about (a killed ssh behind a gateway, a laptop asleep) still ends it there.
 mkfifo "$tmp/stdin"
-sleep 2147483647 > "$tmp/stdin" &
+while :; do echo; sleep 15; done > "$tmp/stdin" 2>/dev/null &
 keeper=$!
 
 printf 'rx: %s, %s + %s changed file(s), sent in %ss\n' "$box" "${sha:0:9}" "$changed" \
