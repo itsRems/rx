@@ -17,6 +17,7 @@
 #   rx doctor            check the config and every box
 #   rx ports <host> <port,port,...>   forward a box's ports to 127.0.0.1 here
 #   rx box add <name> [--volume PATH | --no-volume]   make a Railway box (rx box -h)
+#   rx gc <host> [--dry-run]   clean up the host's copies now (box/rx-gc.sh)
 #
 # Configuration lives in ${RX_CONFIG_DIR:-~/.config/rx}: `config` (shell
 # variables, see examples/config), `ssh_config` (written by
@@ -54,6 +55,12 @@
 # A repository can ship a profile (.rx/profile.sh, or RX_PROFILE from
 # repos/<repo>.sh) that the box sources: rx_slots "<cmd>" says how many slots a
 # command needs, rx_before runs right before the command (env, helpers).
+#
+# Each host drops its copies of checkouts you no longer have, and frees space
+# when its disk runs low (box/rx-gc.sh). RX_GC_<host> sets a host's floor:
+# RX_GC_rx_mini="min=80 target=120 gone=2h every=15m" keeps 80 GB free there,
+# cleans toward 120, drops copies of gone checkouts 2 hours after their last
+# run, and on a Mac runs the cleanup every 15 minutes even while no rx runs.
 set -euo pipefail
 
 usage() {
@@ -82,10 +89,64 @@ slots="${RX_SLOTS:-}"
 # checkout also holds the box's rx state (.rx), so a box volume mounted at that
 # folder keeps the dependency store beside the copies.
 roots="${RX_ROOTS:-$HOME}"
+# A macOS host's non-interactive shell has no Homebrew on PATH (bash 5, flock,
+# mise) and no docker (OrbStack's, after everything else).
+rpath='PATH=/opt/homebrew/bin:$PATH:$HOME/.orbstack/bin'
+q() { printf '%q' "$1"; }
+# A host's own setting: hostvar PREFIX rx-mini reads RX_PREFIX_rx_mini.
+hostvar() { local v="RX_$1_${2//[^A-Za-z0-9]/_}"; printf '%s' "${!v:-}"; }
+# gc_keep <host> <prefix> <state> <script>: what the host's cleanup must know
+# from here (bin/rx-gc-keep): which checkouts still exist, and which of its
+# copies' commits are on a remote. <script> lists the host's copies. Fails
+# when the host can't list them: a partial list would read as gone.
+gc_keep() {
+  local rc
+  "$SSH" "$1" "$rpath; RX_GC_LIST=1 bash $(q "$4") - $(q "$2") $(q "$3")" > "$tmp/gc-copies" 2>/dev/null || return 1
+  set -f
+  "$RX_HOME/bin/rx-gc-keep" "$2" "$RX_CONFIG_DIR/state/roots" $roots < "$tmp/gc-copies"
+  rc=$?
+  set +f
+  return "$rc"
+}
 
 case "${1:-}" in
   ports) shift; exec node "$RX_HOME/bin/rx-ports.mjs" "$@" ;;
   box) shift; exec "$RX_HOME/bin/rx-box" "$@" ;;
+  gc)
+    # rx gc HOST [--dry-run]: the host's disk cleanup (box/rx-gc.sh), now, with
+    # its RX_GC_<host> settings; --dry-run prints what it would remove.
+    h="${2:-}"
+    [ -n "$h" ] || { echo "usage: rx gc HOST [--dry-run]" >&2; exit 2; }
+    dry=0
+    [ "${3:-}" = --dry-run ] && dry=1
+    p="$(hostvar PREFIX "$h")"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/rx.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    if tar --version 2>/dev/null | grep -q bsdtar; then tarflags=(--no-xattrs --no-mac-metadata); else tarflags=(); fi
+    rc=0
+    set -f
+    for r in $roots; do
+      set +f
+      d="$p${r%/}/.rx"
+      # This version of the script, in a scratch folder there; a real run
+      # then installs it where runs and the schedule start it.
+      t="$(COPYFILE_DISABLE=1 tar "${tarflags[@]}" -cf - -C "$RX_HOME/box" rx-gc.sh \
+        | "$SSH" "$h" "$rpath; [ -d $(q "$d") ] || exit 0; t=\$(mktemp -d /tmp/rx-gc.XXXXXX) && tar -xf - -C \$t && echo \$t")" || { rc=255; continue; }
+      [ -n "$t" ] || continue
+      if ! gc_keep "$h" "$p" "$d" "$t/rx-gc.sh" > "$tmp/keep"; then
+        echo "rx: $h didn't list its copies of $r; nothing cleaned there" >&2
+        "$SSH" "$h" "rm -rf $t" || true
+        rc=1; continue
+      fi
+      if [ "$dry" = 1 ]; then
+        run="RX_GC_DRY_RUN=1 RX_GC_SETTINGS=$(q "$(hostvar GC "$h")") bash $t/rx-gc.sh $t/keep.txt $(q "$p") $(q "$d")"
+      else
+        run="mkdir -p $(q "$d/gc") && mv -f $t/rx-gc.sh $(q "$d/gc/rx-gc.sh") && RX_GC_SETTINGS=$(q "$(hostvar GC "$h")") bash $(q "$d/gc/rx-gc.sh") $t/keep.txt $(q "$p") $(q "$d") 2>&1 | tee -a $(q "$d/gc/gc.log")"
+      fi
+      "$SSH" "$h" "$rpath; cat > $t/keep.txt; $run; rm -rf $t" < "$tmp/keep" || rc=$?
+    done
+    set +f
+    exit "$rc" ;;
   doctor)
     rc=0
     echo "rx $(git -C "$RX_HOME" rev-parse --short HEAD 2>/dev/null || echo '?') at $RX_HOME"
@@ -99,6 +160,8 @@ case "${1:-}" in
       # A Mac runner's non-interactive shell has no Homebrew on PATH (flock, mise).
       out="$("$SSH" -o ConnectTimeout=8 "$h" 'PATH=/opt/homebrew/bin:$PATH; mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || sysctl -n hw.memsize 2>/dev/null); cpu=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || sysctl -n hw.ncpu); pids=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo -); echo "$(uname -sm), cpu=$cpu mem=$mem pids=$pids, disk free $(df -Pk / | awk "NR==2{print int(\$4/1048576)}") GB, $(command -v git >/dev/null && echo git) $(command -v flock >/dev/null && echo flock) $(command -v mise >/dev/null && echo mise)"' 2>&1)" \
         && echo "  $h: $out" || { echo "  $h: UNREACHABLE: $(echo "$out" | tail -1)"; rc=1; }
+      g="$(hostvar GC "$h")"
+      [ -z "$g" ] || echo "    disk cleanup: $g"
     done
     exit "$rc" ;;
 esac
@@ -199,14 +262,10 @@ set -f; order=(${RX_BOX_ORDER:-$boxes}); set +f
 for i in "${!order[@]}"; do [ "${order[$i]}" = "$box" ] && boxindex=$i; done
 # A host whose own disk holds checkouts at the same paths (another Mac of
 # yours) gets every rx path under a prefix: RX_PREFIX_<host, - as _>.
-pvar="RX_PREFIX_${box//[^A-Za-z0-9]/_}"
-rprefix="${!pvar:-}"
+rprefix="$(hostvar PREFIX "$box")"
 rxd="$rprefix$base/.rx"
 rroot="$rprefix$root"
 bare="$rxd/$repo.git"
-# A macOS host's non-interactive shell has no Homebrew on PATH (bash 5, flock,
-# mise) and no docker (OrbStack's, after everything else).
-rpath='PATH=/opt/homebrew/bin:$PATH:$HOME/.orbstack/bin'
 
 sha="$(git -C "$root" rev-parse HEAD)"
 mkdir -p "$RX_CONFIG_DIR/state"
@@ -230,8 +289,6 @@ cp "$gitdir/index" "$tmp/index" 2>/dev/null || true
 GIT_INDEX_FILE="$tmp/index" git -C "$root" add -A
 tree="$(GIT_INDEX_FILE="$tmp/index" git -C "$root" write-tree)"
 changed="$(git -C "$root" diff --name-only "$sha" "$tree" | wc -l | tr -d ' ')"
-
-q() { printf '%q' "$1"; }
 
 # The remote half is one SSH session, so its lock on this checkout lasts
 # exactly as long as the session. The command runs in its own process group,
@@ -314,6 +371,18 @@ fi
 fi
 # The copies this box holds, for rx-gc.sh.
 grep -qxF -- "\$root" "\$rxd/roots" 2>/dev/null || printf '%s\\n' "\$root" >> "\$rxd/roots"
+# A host with a disk floor (RX_GC_<host>): a run that finds the disk under it
+# starts the cleanup beside itself, at most every 2 minutes. This copy is
+# safe from it: this run holds its lock.
+if [ -f "\$rxd/gc/settings" ] && [ -f "\$rxd/gc/rx-gc.sh" ]; then
+  gmin="\$(tr ' ' '\\n' < "\$rxd/gc/settings" | sed -n 's/^min=//p')"
+  gfree="\$(df -Pk "\$rxd" | awk 'NR==2 { print int(\$4 / 1048576) }')"
+  if [ -n "\$gmin" ] && [ "\$gfree" -lt "\$gmin" ] 2>/dev/null && [ -z "\$(find "\$rxd/gc/last-run" -mmin -2 2>/dev/null)" ]; then
+    echo "rx: \$gfree GB free on $box, under its \$gmin GB floor: removing idle build output and copies in the background" >&2
+    touch "\$rxd/gc/last-run"
+    \$SETSID bash "\$rxd/gc/rx-gc.sh" "\$rxd/gc/keep.txt" $(q "$rprefix") "\$rxd" </dev/null >>"\$rxd/gc/gc.log" 2>&1 9>&- 3<&- 21>&- 22>&- 23>&- 24>&- 25>&- 26>&- 27>&- 28>&- 29>&- &
+  fi
+fi
 # The repository's profile, from the snapshot itself.
 if [ -f "\$profile" ]; then . "./\$profile"; fi
 # A box-wide cap on heavy work: a run holds slots (RX_SLOTS on the box, default
@@ -480,6 +549,8 @@ watch=\$!
 wait \$pid
 rc=\$?
 ran=1
+# The copy's last use, for rx-gc.sh: when its last run ended.
+touch "/tmp/rx/\$key.lock" 2>/dev/null || true
 kill \$watch 2>/dev/null
 # Whatever the command left in its process group goes with it.
 kill -TERM -- -\$pid 2>/dev/null
@@ -507,7 +578,7 @@ fi
 # connection opened before a redeploy stays up but talks to the removed
 # container and returns nothing. Then drop it and connect again, once.
 # It also installs, sent on stdin as a tar, rx's own box helpers.
-init="$rpath; [ -d '$bare' ] || { mkdir -p '$(dirname "$bare")' && git init -q --bare '$bare'; }; mkdir -p $rxd/bin && in=\$(mktemp -d $rxd/in.XXXXXX) && tar -xf - -C \$in && mv -f \$in/rx-gc.sh $rxd/bin/rx-gc.sh && mv -f \$in/rx-setsid $rxd/bin/rx-setsid && mkdir -p /tmp/rx && mv -f \$in/run.sh /tmp/rx/run-$token.sh && rm -rf \$in; echo rx-ok"
+init="$rpath; [ -d '$bare' ] || { mkdir -p '$(dirname "$bare")' && git init -q --bare '$bare'; }; mkdir -p $rxd/bin $rxd/gc && in=\$(mktemp -d $rxd/in.XXXXXX) && tar -xf - -C \$in && mv -f \$in/rx-gc.sh $rxd/gc/rx-gc.sh && mv -f \$in/rx-setsid $rxd/bin/rx-setsid && mkdir -p /tmp/rx && mv -f \$in/run.sh /tmp/rx/run-$token.sh && rm -rf \$in; echo rx-ok"
 # BSD tar (macOS) needs these flags to leave Apple metadata out; GNU tar has none.
 if tar --version 2>/dev/null | grep -q bsdtar; then tarflags=(--no-xattrs --no-mac-metadata); else tarflags=(); fi
 payload() { COPYFILE_DISABLE=1 tar "${tarflags[@]}" -cf - -C "$RX_HOME/box" rx-gc.sh rx-setsid -C "$tmp" run.sh; }
@@ -519,16 +590,20 @@ if [ "$(payload | "$SSH" "$box" "$init" 2>/dev/null)" != "rx-ok" ]; then
   fi
 fi
 # At most every 15 minutes per box: drop its copies of checkouts this machine no
-# longer has, and least recently used copies when its disk runs low
-# (box/rx-gc.sh), in the background there. The QA boxes are VMs with a 25 GB
-# disk and no volume, so a few new checkouts can fill one within the hour.
+# longer has, and least recently used copies (their build output first) when
+# its disk runs low (box/rx-gc.sh, with the host's RX_GC_<host> settings), in
+# the background there. The QA boxes are VMs with a 25 GB disk and no volume,
+# so a few new checkouts can fill one within the hour; a Mac runner's native
+# builds take 20 GB a copy.
 stamp="$RX_CONFIG_DIR/state/gc-$box"
 if [ -z "$(find "$stamp" -mmin -15 2>/dev/null)" ]; then
   touch "$stamp"
   # Every checkout rx has run from that still exists here.
-  while IFS= read -r d; do [ -d "$d" ] && printf '%s\n' "$d"; done < "$RX_CONFIG_DIR/state/roots" > "$tmp/keep"
-  cp "$tmp/keep" "$RX_CONFIG_DIR/state/roots"
-  "$SSH" "$box" "$rpath; mkdir -p /tmp/rx && cat > /tmp/rx/gc-keep.txt && { nohup bash $rxd/bin/rx-gc.sh /tmp/rx/gc-keep.txt '$rprefix' '$rxd' > /tmp/rx/gc.log 2>&1 < /dev/null & }" < "$tmp/keep" || true
+  while IFS= read -r d; do [ -d "$d" ] && printf '%s\n' "$d"; done < "$RX_CONFIG_DIR/state/roots" > "$tmp/roots"
+  cp "$tmp/roots" "$RX_CONFIG_DIR/state/roots"
+  if gc_keep "$box" "$rprefix" "$rxd" "$rxd/gc/rx-gc.sh" > "$tmp/keep"; then
+    "$SSH" "$box" "$rpath; cat > $rxd/gc/keep.in && { RX_GC_SETTINGS=$(q "$(hostvar GC "$box")") nohup bash $rxd/gc/rx-gc.sh $rxd/gc/keep.in '$rprefix' '$rxd' >> $rxd/gc/gc.log 2>&1 < /dev/null & }" < "$tmp/keep" || true
+  fi
 fi
 GIT_SSH_COMMAND="$SSH" git -C "$root" push -q --no-verify --force "$box:$bare" \
   "$sha:refs/rx/$key" "${tree}:refs/rx/$key-tree"

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# rx-gc-keep <prefix> <ran-from> <root>...: the keep list a host's cleanup
+# (box/rx-gc.sh) works from, made on your machine.
+#
+# Reads the host's copies on stdin, "<path there><TAB><repo><TAB><commit>" a
+# line (rx-gc.sh with RX_GC_LIST=1). <prefix> is where that host mirrors your
+# paths, <ran-from> lists the checkouts rx has run from here, and each <root>
+# is one of RX_ROOTS. Prints:
+#
+#   keep<TAB><path><TAB><why>   each of those checkouts that still exists here
+#   pushed<TAB><commit>         each copy's commit a remote branch here contains
+#
+# A clove clone whose folder is here but not its checkout is only unmounted
+# (clove unmounts idle clones): it counts as here. A commit counts as pushed
+# when a remote-tracking branch contains it, in the checkout itself or in
+# <root>/<repo>, the repository's main checkout; anything else, the host keeps.
+set -u
+prefix="${1%/}"
+ran="$2"
+shift 2
+tab="$(printf '\t')"
+
+# Why <path> still exists here, or fails.
+there() {
+  if [ -d "$1" ]; then echo here; return 0; fi
+  case "$1" in
+    */*.clove/*/*) if [ -d "${1%/*}" ]; then echo "clove clone, unmounted"; return 0; fi ;;
+  esac
+  return 1
+}
+# Whether a remote-tracking branch of the checkout at <dir> contains <commit>.
+on_remote() {
+  [ -d "$1" ] && [ -n "$(git -C "$1" for-each-ref --count=1 --format=x --contains "$2" refs/remotes/ 2>/dev/null)" ]
+}
+
+listing="$(cat)"
+{
+  [ -f "$ran" ] && cat "$ran"
+  printf '%s\n' "$listing" | while IFS="$tab" read -r p _; do [ -n "$p" ] && printf '%s\n' "${p#"$prefix"}"; done
+} | sort -u | while IFS= read -r c; do
+  [ -n "$c" ] || continue
+  if why="$(there "$c")"; then printf 'keep\t%s\t%s\n' "$c" "$why"; fi
+done
+printf '%s\n' "$listing" | while IFS="$tab" read -r p repo sha; do
+  [ -n "$sha" ] || continue
+  dirs=("${p#"$prefix"}")
+  if [ -n "$repo" ]; then for r in "$@"; do dirs+=("${r%/}/$repo"); done; fi
+  for d in "${dirs[@]}"; do
+    if on_remote "$d" "$sha"; then printf 'pushed\t%s\n' "$sha"; break; fi
+  done
+done | sort -u
+exit 0
