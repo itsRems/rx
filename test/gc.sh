@@ -79,12 +79,19 @@ for c in $cases; do
   # fingerprints live under build/), and a .fingerprint there before.
   : > "$t/debug/.cargo-lock"
   case "$c" in idle|gone-dirty) mkdir -p "$t/debug/.fingerprint"; rm -f "$t/debug/.cargo-lock" ;; esac
-  # target/ is build output a repo ignores.
-  printf 'native/target/\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
+  # target/ and node_modules/ are output a repo ignores.
+  printf 'native/target/\nnode_modules/\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
+  mkdir -p "$d/node_modules/dep" "$d/web/node_modules/dep"
+  echo dep > "$d/node_modules/dep/index.js"; echo dep > "$d/web/node_modules/dep/index.js"
   find "$d" -exec touch -t "$old" {} + 2>/dev/null
   l="$(lockof "$d")"; locks+=("$l"); : > "$l"; touch -t "$old" "$l"
 done
 echo changed > "$base/gone-dirty/proj/a"
+# A node_modules the repo tracks is source, not output.
+mkdir -p "$base/gone-dirty/proj/vendor/node_modules"
+echo vendored > "$base/gone-dirty/proj/vendor/node_modules/v.js"
+g -C "$base/gone-dirty/proj" add -f vendor/node_modules/v.js
+touch -t "$old" "$base/gone-dirty/proj/vendor/node_modules/v.js" "$base/gone-dirty/proj/vendor/node_modules" "$base/gone-dirty/proj/vendor"
 echo new > "$base/gone-untracked/proj/b"
 touch -t "$old" "$base/gone-dirty/proj/a" "$base/gone-untracked/proj/b" "$base/gone-dirty/proj" "$base/gone-untracked/proj"
 ( cd "$base/busy-proc/proj" && exec sleep 300 ) & pids+=($!)
@@ -126,6 +133,21 @@ done
 for c in gone-dirty gone-untracked gone-unpushed; do
   check "$c: source kept, build output removed" "whole $c && ! built $c"
 done
+deps() { [ -d "$base/$1/proj/node_modules" ] || [ -d "$base/$1/proj/web/node_modules" ]; }
+if [ "$(uname)" = Linux ]; then
+  for c in gone-dirty gone-untracked gone-unpushed; do
+    check "$c: node_modules removed on Linux" "! deps $c"
+  done
+else
+  for c in gone-dirty gone-untracked gone-unpushed; do
+    check "$c: node_modules kept on macOS" "deps $c"
+  done
+fi
+for c in busy-proc busy-lock busy-built used-now; do
+  check "$c: node_modules untouched" "deps $c"
+done
+check "a tracked node_modules stays" "grep -qx vendored '$base/gone-dirty/proj/vendor/node_modules/v.js'"
+check "git state intact" "[ -n \"\$(git -C '$base/gone-dirty/proj' rev-parse HEAD)\" ] && git -C '$base/gone-dirty/proj' status --porcelain | grep -q ' a\$'"
 check "uncommitted change still there" "grep -qx changed '$base/gone-dirty/proj/a'"
 check "untracked file still there" "grep -qx new '$base/gone-untracked/proj/b'"
 check "nothing outside the state's folder" "[ -d '$mac/proj/.git' ] && [ -d '$T/remote.git' ]"
