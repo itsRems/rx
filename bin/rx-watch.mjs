@@ -30,3 +30,10 @@ watch(root, { recursive: true }, (_event, file) => {
 });
 // rx closes the pipe when it stops; exit then instead of watching forever.
 process.stdout.on("error", () => process.exit(0));
+// A closed pipe shows only on the next write, and an rx killed outright
+// (SIGKILL, a task runner's stop) leaves nothing to close it: exit as soon as
+// the parent is gone, or a quiet checkout keeps this watcher alive for good.
+const parent = process.ppid;
+setInterval(() => {
+  if (process.ppid !== parent) process.exit(0);
+}, 2000).unref();
