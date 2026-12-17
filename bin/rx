@@ -173,10 +173,31 @@ if [ "$mac" = 1 ] && [ -z "$box" ]; then
     case "$free" in ''|*[!0-9]*) free=0 ;; esac
     if [ "$free" -gt 0 ]; then box="$h"; break; fi
   done
-  if [ -z "$box" ]; then
-    if [ -n "${RX_MACS:-}" ]; then echo "rx: no Mac runner has a free slot; running here" >&2; else echo "rx: no Mac runners (RX_MACS); running here" >&2; fi
+  # A Mac build is 10-25 GB: never fall back to this machine unless asked
+  # (RX_LOCAL=1). Wait for a runner's slot instead (RX_MAC_WAIT seconds,
+  # default 1800), then give up with 125, "it never ran".
+  if [ -z "$box" ] && [ "${RX_LOCAL:-}" = 1 ]; then
+    echo "rx: no Mac runner has a free slot; RX_LOCAL=1, running here" >&2
     cd "$root"
     exec bash -c "$cmd"
+  fi
+  if [ -z "$box" ] && [ -z "${RX_MACS:-}" ]; then
+    echo "rx: no Mac runners (RX_MACS); RX_LOCAL=1 runs it here" >&2
+    exit 125
+  fi
+  waited=0
+  while [ -z "$box" ] && [ "$waited" -lt "${RX_MAC_WAIT:-1800}" ]; do
+    [ "$waited" = 0 ] && echo "rx: no Mac runner has a free slot; waiting for one (RX_LOCAL=1 runs it here)" >&2
+    sleep 20; waited=$((waited + 20))
+    for h in ${RX_MACS:-}; do
+      free="$("$SSH" -o ConnectTimeout=4 "$h" 'PATH=/opt/homebrew/bin:$PATH; mkdir -p /tmp/rx; f=0; for i in $(seq 1 "${RX_SLOTS:-4}"); do exec 8>"/tmp/rx/slot-$i.lock"; flock -n 8 && f=$((f + 1)); exec 8>&-; done; echo "$f"' 2>/dev/null || echo 0)"
+      case "$free" in ''|*[!0-9]*) free=0 ;; esac
+      if [ "$free" -gt 0 ]; then box="$h"; break; fi
+    done
+  done
+  if [ -z "$box" ]; then
+    echo "rx: no Mac runner had a free slot for $((waited / 60)) min; not running here (RX_LOCAL=1 does)" >&2
+    exit 125
   fi
   echo "rx: running on $box" >&2
 fi
