@@ -17,6 +17,10 @@ RX_ROOTS="$HOME/Dev"
 # RX_MACS="rx-mini"
 # A host that keeps its own checkouts at your paths mirrors under a prefix:
 # RX_PREFIX_rx_mini="/Users/you/rx-mirror"
+# A host's disk floor (README, "Disk cleanup"): keep 80 GB free, clean toward
+# 120, drop copies of checkouts you removed 2 hours after their last run, and
+# (on a Mac) check every 15 minutes even while nothing runs.
+# RX_GC_rx_mini="min=80 target=120 gone=2h every=15m"
 
 # Heavy-work slots per box (a run takes 1 unless the repo's profile says more).
 # RX_SLOTS=4

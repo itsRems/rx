@@ -38,6 +38,7 @@ Set up rx for me: follow https://github.com/itsRems/rx/blob/main/SETUP.md
 | `rx ports HOST 3000,5432` | Forward a box's ports to `127.0.0.1` here, all through one SSH session. |
 | `rx doctor` | Check the config and every box. |
 | `rx box add NAME` | Make a Railway box, connect it over SSH and add it to your pool. |
+| `rx gc HOST [--dry-run]` | Clean up a host's copies now (see Disk cleanup); `--dry-run` lists every copy and what would go. |
 
 Each box has slots (4 by default). A run holds one, or more if the repo's profile says so (a parallel test run takes 3). Extra runs queue instead of running the box out of memory. A run that never started exits `125`.
 
@@ -65,6 +66,25 @@ Any Linux machine you can SSH into as root works: it needs bash 4+, git, `flock`
 - **Kernel features** such as KVM need a machine that has them.
 
 Don't use cloud-agent sandboxes as boxes when they put your GitHub or cloud tokens into every shell; a plain service gets none.
+
+## Disk cleanup
+
+A host keeps a copy of each checkout you ran there, and build output piles up in them (a Rust app's `target/` can pass 20 GB). Every 15 minutes of use, rx cleans each host in the background (`box/rx-gc.sh`):
+
+- A copy of a checkout you no longer have goes once no run has used it for a while; any copy unused for two days goes too.
+- Below the host's floor, it frees space, least recently used first: build output (cargo's profile folders, Xcode's DerivedData) in idle copies, then whole copies.
+- A whole copy goes only when it holds nothing your laptop might lack: no uncommitted changes, no untracked files, and its commit on a remote branch (rx checks that here, where the remote branches are). Otherwise only its build output can go.
+- It never touches a copy a run is using, one a process works in, one used in the last 30 minutes, or anything outside rx's own folder there. rx makes a missing copy again on its next run.
+
+Give a host its own floor with one line in `~/.config/rx/config`. On a Mac runner, `every` also installs a launchd agent there, so the disk is looked after while nothing runs; and a run that finds the disk under the floor starts the cleanup right away.
+
+```sh
+# Keep 80 GB free on rx-mini, clean toward 120 GB, drop copies of checkouts you
+# removed 2 hours after their last run, and check every 15 minutes.
+RX_GC_rx_mini="min=80 target=120 gone=2h every=15m"
+```
+
+Defaults without a line: `min=6 target=9 gone=0 idle=2d recent=30m`, no schedule. The host keeps its log in `<root>/.rx/gc/gc.log`. Remove the line and run `rx gc HOST` to take the schedule away.
 
 ## What stays on your laptop
 
