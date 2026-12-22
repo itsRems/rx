@@ -12,13 +12,19 @@
 #
 # A clove clone whose folder is here but not its checkout is only unmounted
 # (clove unmounts idle clones): it counts as here. A commit counts as pushed
-# when a remote-tracking branch contains it, in the checkout itself or in
-# <root>/<repo>, the repository's main checkout; anything else, the host keeps.
+# when the remote still holds it: reachable from one of its branches (as this
+# machine last fetched them) or from a pull request's head, which GitHub keeps
+# after a merged branch is deleted (`git ls-remote origin 'refs/pull/*/head'`,
+# so it reads only refs this machine can see). Checked in the checkout itself
+# or in <root>/<repo>, the repository's main checkout; anything else, the host
+# keeps.
 set -u
 prefix="${1%/}"
 ran="$2"
 shift 2
 tab="$(printf '\t')"
+cache="$(mktemp -d "${TMPDIR:-/tmp}/rx-gc-keep.XXXXXX")"
+trap 'rm -rf "$cache"' EXIT
 
 # Why <path> still exists here, or fails.
 there() {
@@ -28,9 +34,29 @@ there() {
   esac
   return 1
 }
-# Whether a remote-tracking branch of the checkout at <dir> contains <commit>.
+# Every commit the remote holds, as the repository at <dir> knows them:
+# reachable from its remote-tracking branches or from the remote's pull
+# request heads whose commits are here. Made once per repository and run.
+held() {
+  local common f
+  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  f="$cache/$(printf '%s' "$common" | tr '/' '_')"
+  if [ ! -e "$f" ]; then
+    {
+      git -C "$1" for-each-ref --format='%(objectname)' refs/remotes/
+      git -C "$1" ls-remote origin 'refs/pull/*/head' 2>/dev/null | cut -f1
+    } | sort -u \
+      | git -C "$1" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }' \
+      | git -C "$1" rev-list --stdin 2>/dev/null | sort -u > "$f"
+  fi
+  printf '%s\n' "$f"
+}
+# Whether the remote holds <commit>, as the repository at <dir> knows it.
 on_remote() {
-  [ -d "$1" ] && [ -n "$(git -C "$1" for-each-ref --count=1 --format=x --contains "$2" refs/remotes/ 2>/dev/null)" ]
+  local f
+  [ -d "$1" ] || return 1
+  f="$(held "$1")" || return 1
+  grep -qxF -- "$2" "$f"
 }
 
 listing="$(cat)"

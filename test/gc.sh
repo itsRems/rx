@@ -36,6 +36,15 @@ pushed="$(g -C "$mac/proj" rev-parse HEAD)"
 echo two > "$mac/proj/a"
 g -C "$mac/proj" commit -qam two
 local_only="$(g -C "$mac/proj" rev-parse HEAD)"
+# A merged pull request whose branch is gone: the remote keeps its head under
+# refs/pull/, and this machine no longer has a branch holding it.
+g -C "$mac/proj" checkout -q -b gone-branch "$pushed"
+echo pr1 > "$mac/proj/c"; g -C "$mac/proj" add c; g -C "$mac/proj" commit -qm pr1
+in_pr="$(g -C "$mac/proj" rev-parse HEAD)"
+echo pr2 >> "$mac/proj/c"; g -C "$mac/proj" commit -qam pr2
+g -C "$mac/proj" push -q origin HEAD:refs/pull/7/head 2>/dev/null
+g -C "$mac/proj" checkout -q -
+g -C "$mac/proj" branch -q -D gone-branch
 
 echo "== rx-gc-keep"
 # Clones as clove lays them out: proj.clove/<name>/proj.
@@ -45,7 +54,8 @@ printf '%s\t%s\t%s\n' \
   "$P$mac/proj.clove/mounted/proj" proj "$pushed" \
   "$P$mac/proj.clove/unmounted/proj" proj "$local_only" \
   "$P$mac/proj.clove/removed/proj" proj "$pushed" \
-  "$P$mac/proj-worktrees/gone" proj "$pushed" > "$T/listing"
+  "$P$mac/proj-worktrees/gone" proj "$pushed" \
+  "$P$mac/proj.clove/merged/proj" proj "$in_pr" > "$T/listing"
 : > "$T/ran-from"
 "$here/bin/rx-gc-keep" "$P" "$T/ran-from" "$mac" < "$T/listing" > "$T/keep-out"
 check "a checkout that exists is kept" "grep -qxF \"keep	$mac/proj.clove/mounted/proj	here\" '$T/keep-out'"
@@ -54,6 +64,7 @@ check "a removed clove clone is gone" "! grep -qF '$mac/proj.clove/removed/' '$T
 check "a removed worktree is gone" "! grep -qF '$mac/proj-worktrees/gone' '$T/keep-out'"
 check "a commit on a remote branch is pushed" "grep -qxF \"pushed	$pushed\" '$T/keep-out'"
 check "a local-only commit is not" "! grep -qxF \"pushed	$local_only\" '$T/keep-out'"
+check "a commit under a pull request's head is pushed, its branch gone" "grep -qxF \"pushed	$in_pr\" '$T/keep-out'"
 
 echo "== rx-gc.sh"
 # The host: a bare repo with one copy per case, all last used 3 hours ago.
