@@ -116,6 +116,22 @@ g -C "$base/gone-dirty/proj" add -f vendor/node_modules/v.js
 touch -t "$old" "$base/gone-dirty/proj/vendor/node_modules/v.js" "$base/gone-dirty/proj/vendor/node_modules" "$base/gone-dirty/proj/vendor"
 echo new > "$base/gone-untracked/proj/b"
 touch -t "$old" "$base/gone-dirty/proj/a" "$base/gone-untracked/proj/b" "$base/gone-dirty/proj" "$base/gone-untracked/proj"
+# Old codegen objects (<crate>.<unit>.<build>.rcgu.o) in out folders under
+# target/: for crate app, set aaa is old, bbb is from 40 minutes ago and ccc
+# (the newest) from 10; crate lib has one old set. Only aaa may go, and only
+# where no build runs. Objects elsewhere stay whatever their age.
+stamp() { date -v-"$1"M +%Y%m%d%H%M 2>/dev/null || date -d "-$1 minutes" +%Y%m%d%H%M; }
+for c in busy-proc busy-lock busy-built used-now; do
+  o="$base/$c/proj/native/target/debug/build/app/h1/out"; l="$base/$c/proj/native/target/debug/build/lib/h2/out"
+  mkdir -p "$o" "$l" "$base/$c/proj/src/out"
+  for f in app.u1.aaa.rcgu.o app.u2.aaa.rcgu.o app keep.o; do echo x > "$o/$f"; touch -t "$old" "$o/$f"; done
+  echo x > "$o/app.u1.bbb.rcgu.o"; touch -t "$(stamp 40)" "$o/app.u1.bbb.rcgu.o"
+  for f in app.u1.ccc.rcgu.o app.u2.ccc.rcgu.o; do echo x > "$o/$f"; touch -t "$(stamp 10)" "$o/$f"; done
+  echo x > "$l/lib.u1.zzz.rcgu.o"; touch -t "$old" "$l/lib.u1.zzz.rcgu.o"
+  echo x > "$base/$c/proj/native/target/debug/deps/old.u1.aaa.rcgu.o"; touch -t "$old" "$base/$c/proj/native/target/debug/deps/old.u1.aaa.rcgu.o"
+  echo x > "$base/$c/proj/src/out/x.u1.aaa.rcgu.o"; touch -t "$old" "$base/$c/proj/src/out/x.u1.aaa.rcgu.o"
+  echo x > "$base/$c/proj/src/out/x.u1.bbb.rcgu.o"
+done
 ( cd "$base/busy-proc/proj" && exec sleep 300 ) & pids+=($!)
 flock "$(lockof "$base/busy-lock/proj")" sleep 300 & pids+=($!)
 touch "$base/busy-built/proj/native/target/debug/deps/libx.rlib"
@@ -138,6 +154,8 @@ check "dry run: uncommitted changes protect the copy" "grep -q 'gone-dirty/proj:
 check "dry run: untracked files protect the copy" "grep -q 'gone-untracked/proj: .*whole copy protected: untracked files' '$T/dry.out'"
 check "dry run: an unpushed commit protects the copy" "grep -q 'gone-unpushed/proj: .*whole copy protected: commit ${local_only:0:9} on no remote' '$T/dry.out'"
 check "dry run changes nothing" "built idle && [ -d '$base/gone-clean/proj' ]"
+check "dry run: lists old object sets" "grep -q 'would remove 1 old object sets in .*used-now/proj' '$T/dry.out'"
+check "dry run: keeps old object sets" "[ -f '$base/used-now/proj/native/target/debug/build/app/h1/out/app.u1.aaa.rcgu.o' ]"
 # First with room to spare: only copies of gone checkouts can go.
 RX_GC_SETTINGS="min=0 target=0 gone=2h" bash "$here/box/rx-gc.sh" "$T/keep.txt" "$P" "$state" > "$T/run1.out" 2>&1
 check "a clean, pushed copy of a gone checkout goes" "gone gone-clean"
@@ -145,6 +163,21 @@ check "an unmounted clone's copy stays: its checkout is there" "whole unmounted 
 for c in gone-dirty gone-untracked gone-unpushed; do
   check "$c: kept whole though its checkout is gone" "whole $c && built $c"
 done
+objs() { local o="$base/$1/proj/native/target/debug/build"; [ -f "$o/app/h1/out/app.u1.aaa.rcgu.o" ] || [ -f "$o/app/h1/out/app.u2.aaa.rcgu.o" ]; }
+kept_objs() {
+  local d="$base/$1/proj" o="$base/$1/proj/native/target/debug/build"
+  [ -f "$o/app/h1/out/app.u1.bbb.rcgu.o" ] && [ -f "$o/app/h1/out/app.u1.ccc.rcgu.o" ] && [ -f "$o/app/h1/out/app.u2.ccc.rcgu.o" ] \
+    && [ -f "$o/app/h1/out/app" ] && [ -f "$o/app/h1/out/keep.o" ] && [ -f "$o/lib/h2/out/lib.u1.zzz.rcgu.o" ] \
+    && [ -f "$d/native/target/debug/deps/old.u1.aaa.rcgu.o" ] && [ -f "$d/src/out/x.u1.aaa.rcgu.o" ]
+}
+for c in busy-built used-now; do
+  check "$c: old object sets go though the copy was just used" "! objs $c"
+  check "$c: the newest set, recent sets, other files and objects outside target/**/out stay" "kept_objs $c"
+done
+for c in busy-proc busy-lock; do
+  check "$c: old object sets stay while a build may run" "objs $c && kept_objs $c"
+done
+check "the log counts the sets it removed" "grep -q 'removed 1 old object sets in .*used-now/proj' '$T/run1.out'"
 check "the log says why a copy stayed" "grep -q 'kept .*gone-dirty/proj (gone from your machine.*uncommitted changes: only its build output may go)' '$T/run1.out'"
 # Then under a floor no disk reaches: everything it may remove goes.
 RX_GC_SETTINGS="$settings" bash "$here/box/rx-gc.sh" "$T/keep.txt" "$P" "$state" > "$T/run2.out" 2>&1
