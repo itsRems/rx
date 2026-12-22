@@ -245,22 +245,39 @@ else
   { ps -A -ww -o command= 2>/dev/null; lsof -a -u "$uid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; } | sed 's/$/ /' > "$tmpd/procs"
 fi
 
-# The build output in a copy: each profile folder (debug, release, a target
-# triple's debug) of a cargo target dir, which is the one cargo locks while
-# it builds (.cargo-lock; older cargo also keeps a .fingerprint there), and
-# Xcode DerivedData folders a build put inside the checkout. A target dir is
-# one holding a CACHEDIR.TAG, or named target.
+# The build output in a copy, each a folder git ignores and tracks nothing in:
+# - each profile folder (debug, release, a target triple's debug) of a cargo
+#   target dir, the one cargo locks while it builds (.cargo-lock; older cargo
+#   also keeps a .fingerprint there); a target dir holds a CACHEDIR.TAG or is
+#   named target;
+# - Xcode DerivedData folders a build put inside the checkout;
+# - Gradle's build folder beside each build.gradle(.kts), and its .gradle
+#   cache beside settings.gradle(.kts).
 outputs() {
-  local t
+  local t o
   {
-    find "$1" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -name CACHEDIR.TAG -print 2>/dev/null \
-      | sed 's:/CACHEDIR.TAG$::'
-    find "$1" -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o -type d -name target -print -prune 2>/dev/null
-  } | sort -u | while IFS= read -r t; do
-      find "$t" -mindepth 2 -maxdepth 3 \( -name .cargo-lock -o -name .fingerprint \) 2>/dev/null \
-        | sed 's:/[^/]*$::'
-    done | sort -u
-  find "$1" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o -type d -name DerivedData -print -prune 2>/dev/null
+    {
+      find "$1" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -name CACHEDIR.TAG -print 2>/dev/null \
+        | sed 's:/CACHEDIR.TAG$::'
+      find "$1" -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o -type d -name target -print -prune 2>/dev/null
+    } | sort -u | while IFS= read -r t; do
+        find "$t" -mindepth 2 -maxdepth 3 \( -name .cargo-lock -o -name .fingerprint \) 2>/dev/null \
+          | sed 's:/[^/]*$::'
+      done
+    find "$1" -maxdepth 8 \( -name node_modules -o -name .git -o -name target \) -prune \
+      -o -type d -name DerivedData -print -prune 2>/dev/null
+    find "$1" -maxdepth 8 \( -name node_modules -o -name .git -o -name target -o -name DerivedData -o -name build -o -name .gradle \) -prune \
+      -o \( -name build.gradle -o -name build.gradle.kts -o -name settings.gradle -o -name settings.gradle.kts \) -print 2>/dev/null \
+      | while IFS= read -r t; do
+        case "$t" in
+          */settings.gradle|*/settings.gradle.kts) [ -d "${t%/*}/.gradle" ] && printf '%s\n' "${t%/*}/.gradle" ;;
+          *) [ -d "${t%/*}/build" ] && printf '%s\n' "${t%/*}/build" ;;
+        esac
+      done
+  } | sort -u | while IFS= read -r o; do
+      git -C "$1" check-ignore -q -- "${o#"$1"/}" 2>/dev/null || continue
+      [ -z "$(git -C "$1" ls-files -- "${o#"$1"/}" 2>/dev/null | head -1)" ] && printf '%s\n' "$o"
+    done
 }
 # Installed dependencies, on a Linux box: each node_modules git ignores and
 # tracks nothing in. The next run installs them again from the lockfile (its

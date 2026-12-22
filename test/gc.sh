@@ -90,14 +90,25 @@ for c in $cases; do
   # fingerprints live under build/), and a .fingerprint there before.
   : > "$t/debug/.cargo-lock"
   case "$c" in idle|gone-dirty) mkdir -p "$t/debug/.fingerprint"; rm -f "$t/debug/.cargo-lock" ;; esac
-  # target/ and node_modules/ are output a repo ignores.
-  printf 'native/target/\nnode_modules/\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
+  # target/, node_modules/, Xcode's and Gradle's output are what a repo ignores.
+  printf 'native/target/\nnode_modules/\nDerivedData/\nbuild/\n.gradle/\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
+  # (The Gradle scripts stand in for tracked ones: excluded so the copy reads clean.)
+  printf 'mobile/android/app/build.gradle.kts\nmobile/android/settings.gradle.kts\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
+  mkdir -p "$d/mobile/ios/build/DerivedData/Build" "$d/mobile/android/app/build/outputs" "$d/mobile/android/.gradle/8.14"
+  echo x > "$d/mobile/ios/build/DerivedData/Build/x"; echo x > "$d/mobile/android/app/build/outputs/x"
+  echo x > "$d/mobile/android/.gradle/8.14/x"
+  : > "$d/mobile/android/app/build.gradle.kts"; : > "$d/mobile/android/settings.gradle.kts"
   mkdir -p "$d/node_modules/dep" "$d/web/node_modules/dep"
   echo dep > "$d/node_modules/dep/index.js"; echo dep > "$d/web/node_modules/dep/index.js"
   find "$d" -exec touch -t "$old" {} + 2>/dev/null
   l="$(lockof "$d")"; locks+=("$l"); : > "$l"; touch -t "$old" "$l"
 done
 echo changed > "$base/gone-dirty/proj/a"
+# A build folder the repo tracks is source, not output.
+mkdir -p "$base/gone-dirty/proj/tools/build"
+echo tracked > "$base/gone-dirty/proj/tools/build/b.sh"; : > "$base/gone-dirty/proj/tools/build.gradle"
+g -C "$base/gone-dirty/proj" add -f tools/build/b.sh tools/build.gradle
+touch -t "$old" "$base/gone-dirty/proj/tools/build/b.sh" "$base/gone-dirty/proj/tools/build" "$base/gone-dirty/proj/tools/build.gradle" "$base/gone-dirty/proj/tools"
 # A node_modules the repo tracks is source, not output.
 mkdir -p "$base/gone-dirty/proj/vendor/node_modules"
 echo vendored > "$base/gone-dirty/proj/vendor/node_modules/v.js"
@@ -158,6 +169,13 @@ for c in busy-proc busy-lock busy-built used-now; do
   check "$c: node_modules untouched" "deps $c"
 done
 check "a tracked node_modules stays" "grep -qx vendored '$base/gone-dirty/proj/vendor/node_modules/v.js'"
+check "a tracked build folder stays" "grep -qx tracked '$base/gone-dirty/proj/tools/build/b.sh'"
+for c in gone-dirty gone-untracked gone-unpushed; do
+  check "$c: DerivedData, Gradle build and .gradle removed" "[ ! -e '$base/'$c'/proj/mobile/ios/build/DerivedData' ] && [ ! -e '$base/'$c'/proj/mobile/android/app/build' ] && [ ! -e '$base/'$c'/proj/mobile/android/.gradle' ]"
+done
+for c in busy-proc busy-lock busy-built used-now; do
+  check "$c: DerivedData and Gradle output untouched" "[ -e '$base/'$c'/proj/mobile/ios/build/DerivedData' ] && [ -e '$base/'$c'/proj/mobile/android/app/build' ]"
+done
 check "git state intact" "[ -n \"\$(git -C '$base/gone-dirty/proj' rev-parse HEAD)\" ] && git -C '$base/gone-dirty/proj' status --porcelain | grep -q ' a\$'"
 check "uncommitted change still there" "grep -qx changed '$base/gone-dirty/proj/a'"
 check "untracked file still there" "grep -qx new '$base/gone-untracked/proj/b'"
