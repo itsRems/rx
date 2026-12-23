@@ -85,7 +85,7 @@ Give a host its own floor with one line in `~/.config/rx/config`. On a Mac runne
 RX_GC_rx_mini="min=80 target=120 gone=2h every=15m"
 ```
 
-Defaults without a line: `min=6 target=9 gone=0 idle=2d recent=30m`, no schedule. The host keeps its log in `<root>/.rx/gc/gc.log`. Remove the line and run `rx gc HOST` to take the schedule away.
+Defaults without a line: `min=6 target=9 gone=0 idle=2d recent=30m objects=1h`, no schedule. `objects` is how old a superseded set of Mac debug-build object files must be before the cleanup removes it, in copies no run holds; shorten it on a host where builds fill the disk faster than the floor reacts. The host keeps its log in `<root>/.rx/gc/gc.log`. Remove the line and run `rx gc HOST` to take the schedule away.
 
 ## What stays on your laptop
 

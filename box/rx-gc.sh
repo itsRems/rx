@@ -24,7 +24,8 @@
 #    (<crate>.<unit>.<build>.rcgu.o, which the debugger reads) in its out
 #    folder under target/, named anew by each build, and nothing removes the
 #    sets earlier builds left. Per crate, every set but the newest goes, and
-#    none written in the last hour. Copies in steady use pile up tens of GB.
+#    none written in the last `objects` (default 1h). Copies in steady use
+#    pile up tens of GB.
 # A whole copy goes only when it holds nothing your machine might lack: no
 # uncommitted changes, no untracked files, and a commit that is on a remote.
 # Otherwise only its build output can go. It never touches a copy an rx run
@@ -35,7 +36,7 @@
 # Settings come from your RX_GC_<host> (bin/rx passes it as RX_GC_SETTINGS),
 # for example "min=80 target=120 gone=2h every=15m"; times take m, h or d.
 # Defaults: min=6 target=9 (or RX_GC_MIN_FREE_GB, RX_GC_TARGET_FREE_GB),
-# gone=0 idle=2d recent=30m every=0. The host keeps them in <state-dir>/gc/,
+# gone=0 idle=2d recent=30m objects=1h every=0. The host keeps them in <state-dir>/gc/,
 # with the last keep list and the log (gc.log). On macOS, `every` installs a
 # launchd agent that runs this that often, so the disk is looked after while
 # no rx runs too; a run of rx whose host has settings also starts this when
@@ -93,6 +94,7 @@ target="${RX_GC_TARGET_FREE_GB:-9}"
 gone=0
 idle=2880
 recent=30
+objects=60
 every=0
 for kv in $settings; do
   v="${kv#*=}"
@@ -102,11 +104,12 @@ for kv in $settings; do
     gone=*) gone="$(mins "$v")" ;;
     idle=*) idle="$(mins "$v")" ;;
     recent=*) recent="$(mins "$v")" ;;
+    objects=*) objects="$(mins "$v")" ;;
     every=*) every="$(mins "$v")" ;;
     *) say "ignoring unknown setting $kv" ;;
   esac
 done
-for n in "$min" "$target" "$gone" "$idle" "$recent" "$every"; do
+for n in "$min" "$target" "$gone" "$idle" "$recent" "$objects" "$every"; do
   case "$n" in ''|*[!0-9]*) say "bad settings: $settings"; exit 2 ;; esac
 done
 [ "$target" -lt "$min" ] && target="$min"
@@ -302,7 +305,7 @@ deps() {
 # The old codegen objects in a copy (see 3. above): "<512-byte blocks> <path>"
 # lines. Only files named <crate>.<unit>.<build>.rcgu.o in an out folder under
 # target/; per crate in each folder, every set but the newest, and none written
-# in the last hour.
+# in the last `objects` minutes.
 stale_objects() {
   local o
   find "$1" -maxdepth 12 \( -name node_modules -o -name .git -o -name incremental \) -prune \
@@ -313,13 +316,13 @@ stale_objects() {
           find . -maxdepth 1 -type f -name '*.rcgu.o' -printf '%T@ %b %f\n'
         else
           find . -maxdepth 1 -type f -name '*.rcgu.o' -exec stat -f '%m %b %N' {} + | sed 's: \./: :'
-        fi ) | awk -v now="$now" -v dir="$o" '
+        fi ) | awk -v now="$now" -v age="$(( objects * 60 ))" -v dir="$o" '
           { n = split($3, p, "."); if (n != 5 || p[4] != "rcgu" || p[5] != "o") next
             t = int($1); k = p[1] "." p[3]; f[NR] = $3; s[NR] = k; b[NR] = $2
             if (t > m[k]) m[k] = t
             if (t > top[p[1]]) { top[p[1]] = t; best[p[1]] = k } }
           END { for (i in f) { split(s[i], q, ".")
-            if (s[i] != best[q[1]] && now - m[s[i]] > 3600) print b[i], dir "/" f[i] } }'
+            if (s[i] != best[q[1]] && now - m[s[i]] > age) print b[i], dir "/" f[i] } }'
     done
 }
 # Why a copy can't be touched now, if it can't.
@@ -399,7 +402,7 @@ drop() {
 }
 
 [ "$dry" = 0 ] && rm -rf -- "$gcd/trash"
-say "rx-gc$([ "$dry" = 1 ] && echo ' (dry run)'): $(gb "$(free_kb)") GB free on $state; min=$min target=$target gone=${gone}m idle=${idle}m recent=${recent}m every=${every}m"
+say "rx-gc$([ "$dry" = 1 ] && echo ' (dry run)'): $(gb "$(free_kb)") GB free on $state; min=$min target=$target gone=${gone}m idle=${idle}m recent=${recent}m objects=${objects}m every=${every}m"
 
 # Each copy, least recently used first: <last use> <gone 0|1> <path>.
 copies | while IFS= read -r d; do

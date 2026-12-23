@@ -177,6 +177,16 @@ done
 for c in busy-proc busy-lock; do
   check "$c: old object sets stay while a build may run" "objs $c && kept_objs $c"
 done
+# `objects` sets how old a set must be: 15 minutes drops the 40-minute set
+# bbb where a build may not run, and never the newest set ccc, nor a set where
+# one does.
+RX_GC_SETTINGS="min=0 target=0 gone=2h objects=15m" bash "$here/box/rx-gc.sh" "$T/keep.txt" "$P" "$state" > "$T/run1b.out" 2>&1
+for c in busy-built used-now; do
+  check "$c: objects=15m also removes the 40-minute set" "[ ! -f '$base/$c/proj/native/target/debug/build/app/h1/out/app.u1.bbb.rcgu.o' ] && [ -f '$base/$c/proj/native/target/debug/build/app/h1/out/app.u1.ccc.rcgu.o' ]"
+done
+for c in busy-proc busy-lock; do
+  check "$c: objects=15m leaves everything while a build may run" "objs $c && [ -f '$base/$c/proj/native/target/debug/build/app/h1/out/app.u1.bbb.rcgu.o' ]"
+done
 check "the log counts the sets it removed" "grep -q 'removed 1 old object sets in .*used-now/proj' '$T/run1.out'"
 check "the log says why a copy stayed" "grep -q 'kept .*gone-dirty/proj (gone from your machine.*uncommitted changes: only its build output may go)' '$T/run1.out'"
 # Then under a floor no disk reaches: everything it may remove goes.
@@ -213,6 +223,41 @@ check "git state intact" "[ -n \"\$(git -C '$base/gone-dirty/proj' rev-parse HEA
 check "uncommitted change still there" "grep -qx changed '$base/gone-dirty/proj/a'"
 check "untracked file still there" "grep -qx new '$base/gone-untracked/proj/b'"
 check "nothing outside the state's folder" "[ -d '$mac/proj/.git' ] && [ -d '$T/remote.git' ]"
+
+# A real cargo build keeps working after its old object sets are cleared: a
+# copy no run holds, with a build script's out folder holding stale sets.
+[ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
+# A rustup shim with no default toolchain: use any installed one.
+if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+  tc="$(rustup toolchain list 2>/dev/null | awk 'NR == 1 { print $1 }')"
+  [ -n "$tc" ] && export RUSTUP_TOOLCHAIN="$tc"
+fi
+if ! cargo --version >/dev/null 2>&1; then
+  echo "skip a real cargo build: cargo is missing"
+else
+  d="$base/rebuild/proj"
+  g --git-dir="$state/proj.git" worktree add -q --detach "$d" "$pushed" 2>/dev/null
+  printf 'native/\n' >> "$(g -C "$d" rev-parse --git-path info/exclude)"
+  mkdir -p "$d/native/src"
+  printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n' > "$d/native/Cargo.toml"
+  echo 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }' > "$d/native/build.rs"
+  echo 'fn main() { println!("hi"); }' > "$d/native/src/main.rs"
+  ( cd "$d/native" && cargo build -q --offline >/dev/null 2>&1 )
+  out="$(ls -d "$d"/native/target/debug/build/demo-*/out 2>/dev/null | head -1)"
+  check "cargo built the demo crate" "[ -n '$out' ] && [ -x '$d/native/target/debug/demo' ]"
+  if [ -n "$out" ]; then
+    for f in demo.u1.aaa.rcgu.o demo.u1.bbb.rcgu.o; do echo x > "$out/$f"; touch -t "$old" "$out/$f"; done
+    echo x > "$out/demo.u1.ccc.rcgu.o"
+    l="$(lockof "$d")"; locks+=("$l"); : > "$l"; touch -t "$old" "$l"
+    sleep 1
+    { printf 'keep\t%s\there\n' "$mac/proj.clove/rebuild/proj"; printf 'pushed\t%s\n' "$pushed"; } > "$T/keep2.txt"
+    RX_GC_SETTINGS="min=0 target=0 objects=10m" bash "$here/box/rx-gc.sh" "$T/keep2.txt" "$P" "$state" > "$T/run3.out" 2>&1
+    check "an idle copy's old object sets go, the newest stays" "[ ! -f '$out/demo.u1.aaa.rcgu.o' ] && [ ! -f '$out/demo.u1.bbb.rcgu.o' ] && [ -f '$out/demo.u1.ccc.rcgu.o' ]"
+    check "the copy still builds, with nothing to recompile" "( cd '$d/native' && cargo build --offline 2>&1 | grep -q 'Finished' && ! cargo build --offline -v 2>&1 | grep -q Compiling )"
+    echo '// edit' >> "$d/native/src/main.rs"
+    check "and rebuilds after an edit" "( cd '$d/native' && cargo build -q --offline && [ -x target/debug/demo ] )"
+  fi
+fi
 
 if [ "$fails" -gt 0 ]; then
   echo "$fails failed"; for f in dry run1 run2; do echo "--- $f"; cat "$T/$f.out"; done; exit 1
