@@ -19,6 +19,12 @@
 #    in a target dir, such as target/debug; anything else in target/ stays;
 #    Xcode DerivedData folders; on Linux, node_modules git ignores), then
 #    whole copies of gone checkouts, then whole idle copies.
+# 3. On every run, old codegen objects in each copy no build runs in, however
+#    recently it was used: a Mac debug build keeps each crate's objects
+#    (<crate>.<unit>.<build>.rcgu.o, which the debugger reads) in its out
+#    folder under target/, named anew by each build, and nothing removes the
+#    sets earlier builds left. Per crate, every set but the newest goes, and
+#    none written in the last hour. Copies in steady use pile up tens of GB.
 # A whole copy goes only when it holds nothing your machine might lack: no
 # uncommitted changes, no untracked files, and a commit that is on a remote.
 # Otherwise only its build output can go. It never touches a copy an rx run
@@ -293,6 +299,29 @@ deps() {
       [ -z "$(git -C "$1" ls-files -- "$r" 2>/dev/null | head -1)" ] && printf '%s\n' "$m"
     done
 }
+# The old codegen objects in a copy (see 3. above): "<512-byte blocks> <path>"
+# lines. Only files named <crate>.<unit>.<build>.rcgu.o in an out folder under
+# target/; per crate in each folder, every set but the newest, and none written
+# in the last hour.
+stale_objects() {
+  local o
+  find "$1" -maxdepth 12 \( -name node_modules -o -name .git -o -name incremental \) -prune \
+    -o -type f -name '*.rcgu.o' -path '*/target/*/out/*' -print 2>/dev/null \
+    | sed 's:/[^/]*$::' | sort -u | while IFS= read -r o; do
+      ( cd "$o" 2>/dev/null || exit 0
+        if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
+          find . -maxdepth 1 -type f -name '*.rcgu.o' -printf '%T@ %b %f\n'
+        else
+          find . -maxdepth 1 -type f -name '*.rcgu.o' -exec stat -f '%m %b %N' {} + | sed 's: \./: :'
+        fi ) | awk -v now="$now" -v dir="$o" '
+          { n = split($3, p, "."); if (n != 5 || p[4] != "rcgu" || p[5] != "o") next
+            t = int($1); k = p[1] "." p[3]; f[NR] = $3; s[NR] = k; b[NR] = $2
+            if (t > m[k]) m[k] = t
+            if (t > top[p[1]]) { top[p[1]] = t; best[p[1]] = k } }
+          END { for (i in f) { split(s[i], q, ".")
+            if (s[i] != best[q[1]] && now - m[s[i]] > 3600) print b[i], dir "/" f[i] } }'
+    done
+}
 # Why a copy can't be touched now, if it can't.
 busy() {
   local d="$1" lock="$2" o last="$now"
@@ -414,6 +443,29 @@ while read -r last g d; do
   lock="/tmp/rx/$(keyof "$d").lock"
   if b="$(in_use "$d")"; then say "kept $d ($why, but $b)"; continue; fi
   drop "$d" "$why" loud
+done < "$tmpd/list"
+
+# 3. Old codegen objects, before the floor is judged: in every copy no build
+# runs in now (no rx run holds it, no process runs in it), whatever its last
+# use, since busy copies are what pile them up.
+while read -r last g d; do
+  removed "$d" && continue
+  inside "$d" || continue
+  lock="/tmp/rx/$(keyof "$d").lock"
+  if [ -e "$lock" ] && ! ( flock -n 9 ) 9>>"$lock"; then continue; fi
+  grep -qF -e "$d/" -e "$d " "$tmpd/procs" && continue
+  stale_objects "$d" | awk -v d="$d/" 'index(substr($0, index($0, " ") + 1), d) == 1' > "$tmpd/objs"
+  [ -s "$tmpd/objs" ] || continue
+  kb="$(awk '{ s += $1 } END { print int(s / 2) }' "$tmpd/objs")"
+  n="$(awk '{ f = substr($0, index($0, " ") + 1); c = split(f, a, "/"); split(a[c], p, "."); print substr(f, 1, length(f) - length(a[c])) p[1] "." p[3] }' "$tmpd/objs" | sort -u | wc -l | tr -d ' ')"
+  if [ "$dry" = 1 ]; then
+    planned=$(( planned + kb ))
+    say "would remove $n old object sets in $d ($(gb "$kb") GB)"
+    continue
+  fi
+  ( flock -n 9 || exit 3; sed 's/^[0-9]* //' "$tmpd/objs" | tr '\n' '\0' | xargs -0 rm -f -- ) 9>>"$lock"
+  if [ $? = 3 ]; then say "skipped old object sets in $d: an rx run took it"; continue; fi
+  say "removed $n old object sets in $d ($(gb "$kb") GB)"
 done < "$tmpd/list"
 
 # 2. Under the floor: build output, then gone copies, then idle copies.

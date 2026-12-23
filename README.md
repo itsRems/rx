@@ -74,7 +74,8 @@ A host keeps a copy of each checkout you ran there, and build output piles up in
 - A copy of a checkout you no longer have goes once no run has used it for a while; any copy unused for two days goes too.
 - Below the host's floor, it frees space, least recently used first: build output (cargo's profile folders, Xcode's DerivedData) in idle copies, then whole copies.
 - A whole copy goes only when it holds nothing your laptop might lack: no uncommitted changes, no untracked files, and its commit on a remote branch (rx checks that here, where the remote branches are). Otherwise only its build output can go.
-- It never touches a copy a run is using, one a process works in, one used in the last 30 minutes, or anything outside rx's own folder there. rx makes a missing copy again on its next run.
+- On every pass it also removes old codegen objects, even in copies in steady use. A Mac debug build keeps each crate's objects (`<crate>.<unit>.<build>.rcgu.o`, for the debugger) in its out folder under `target/` with new names each time, and nothing removes the sets earlier builds left: a copy rebuilt all day piles up tens of GB. Per crate it keeps the newest set and any written in the last hour, and skips a copy while a run holds it or a process works in it.
+- Otherwise it never touches a copy a run is using, one a process works in, one used in the last 30 minutes, or anything outside rx's own folder there. rx makes a missing copy again on its next run.
 
 Give a host its own floor with one line in `~/.config/rx/config`. On a Mac runner, `every` also installs a launchd agent there, so the disk is looked after while nothing runs; and a run that finds the disk under the floor starts the cleanup right away.
 
