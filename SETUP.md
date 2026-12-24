@@ -15,9 +15,9 @@ You are setting up rx for the person you work with. With rx, their heavy command
 not on their laptop. Follow these steps in order and check each one before
 moving on.
 
-Ask the person only for:
-- a `railway login` (they type it; it opens a browser),
-- which Railway workspace to use,
+Ask the person first: do they have a Linux machine they can SSH into as root, or should a Railway service be the box? Then ask only for:
+- their own machine: its address,
+- Railway: a `railway login` (they type it; it opens a browser) and which workspace to use,
 - the folder their code lives in (default `~/Dev`).
 
 Never print, copy or store a secret. The boxes must never hold a GitHub token,
@@ -32,6 +32,8 @@ curl -fsSL https://raw.githubusercontent.com/itsRems/rx/main/install.sh | bash
 This needs `git`, `ssh`, `node` (20 or newer), `python3`, and bash 4 or newer first on PATH. macOS ships bash 3.2, so run `brew install bash` there first. Check that `rx` is on PATH; it installs to `~/.local/bin`.
 
 ### 2. Make a Railway project
+
+Skip this with their own machine.
 
 Check `railway whoami`. If it fails, ask the person to run `railway login`.
 
@@ -53,6 +55,16 @@ RX_ROOTS="/Users/sam/Dev"
 Boxes mirror each checkout at the path it has on the laptop. A box's volume goes at that same path, so dependency caches survive redeploys.
 
 ### 4. Add a box
+
+**Their own Linux machine:**
+
+```sh
+rx box own root@<address>
+```
+
+It makes `~/.ssh/id_ed25519_rx` if it's missing, lets that key in through the person's own SSH setup, installs git, `flock`, mise and Node there (Debian, Ubuntu, Fedora), and adds the machine to `RX_BOXES`. If it can't log in, it prints the line to add on that machine. Go on to step 5.
+
+**A Railway service:**
 
 ```sh
 rx box add box-1

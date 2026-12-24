@@ -20,7 +20,7 @@ Set up rx for me: follow https://github.com/itsRems/rx/blob/main/SETUP.md
 
 1. rx snapshots your working tree into a git tree object through a scratch index. That covers staged, unstaged and untracked files and deletions. It creates no commit, signs nothing, and leaves your index alone.
 2. It pushes the commit and the tree over SSH into a bare repo on the box. After the first run, that takes about a second.
-3. On the box, it checks out the exact snapshot at the same absolute path it has on your laptop. It installs dependencies only when the lockfile changed, using the toolchain the repo pins through mise (Node, pnpm, Rust, …).
+3. On the box, it checks out the exact snapshot at the same absolute path it has on your laptop. It installs dependencies (pnpm, npm, yarn or bun) only when the lockfile changed, using the toolchain the repo pins through mise (Node, pnpm, Rust, …).
 4. It runs the command with live output and exits with its exit code. When rx exits or you press Ctrl-C, everything the command started on the box stops.
 
 **Boxes hold no credentials.** They have no GitHub token and no cloud token. Code only moves from your laptop over SSH, and only your laptop pushes.
@@ -38,6 +38,7 @@ Set up rx for me: follow https://github.com/itsRems/rx/blob/main/SETUP.md
 | `rx ports HOST 3000,5432` | Forward a box's ports to `127.0.0.1` here, all through one SSH session. |
 | `rx doctor` | Check the config and every box. |
 | `rx box add NAME` | Make a Railway box, connect it over SSH and add it to your pool. |
+| `rx box own root@HOST` | Use a Linux machine you already have: installs what rx needs on it and adds it to your pool. |
 | `rx gc HOST [--dry-run]` | Clean up a host's copies now (see Disk cleanup); `--dry-run` lists every copy and what would go. |
 
 Each box has slots (4 by default). A run holds one, or more if the repo's profile says so (a parallel test run takes 3). Extra runs queue instead of running the box out of memory. A run that never started exits `125`.
@@ -51,7 +52,7 @@ Each box has slots (4 by default). A run holds one, or more if the repo's profil
 
 ## Boxes
 
-Any Linux machine you can SSH into as root works: it needs bash 4+, git, `flock`, tar, and `mise` on PATH for the toolchains (plus Node for `rx ports`). Add it to `~/.config/rx/ssh_config` by hand and to `RX_BOXES`. The setup guide uses Railway services instead: `rx box add` makes one in a few minutes, with a volume for warm caches. The box image is `box/Dockerfile`: Ubuntu, git, mise, Node.
+Any Linux machine you can SSH into as root works: `rx box own root@192.168.1.20` installs git, `flock`, mise and Node on it (Debian, Ubuntu, Fedora) and adds it to your pool. Without a machine to spare, `rx box add` makes a Railway service in a few minutes, with a volume for warm caches. The box image is `box/Dockerfile`: Ubuntu, git, mise, Node.
 
 | | Railway service | Your own Linux machine or VM |
 |---|---|---|
@@ -95,7 +96,7 @@ git, gh, pushing and commit signing. Anything that needs your credentials, a win
 
 - **The first push of a big repo is slow.** The box is probably in a region far from you; uploads across an ocean through Railway's SSH gateway can drop to 0.2 MB/s. Make a box near you with `rx box add <name> --region <us-west|us-east|eu-west|southeast-asia>`.
 
-- **Exit 125:** the command never started on the box (it was unreachable, or the checkout failed). The lines above it say why; `rx doctor` checks every box.
+- **Exit 125:** the command never started on the box (the checkout is a shallow clone, the box was unreachable, or the checkout failed). The lines above it say why; `rx doctor` checks every box.
 - **`box busy (this run needs N of M slots); waiting`:** other runs hold the box's slots, and this one starts when they finish. Add a box (`rx box add box-2`) to spread checkouts out.
 - **`can't reach <box>`, or a run hangs right after a box redeployed:** rx keeps one SSH connection per box open for 10 minutes, and one opened before a redeploy can talk to the old box. rx reconnects once by itself; if that doesn't help, drop the connection with `~/.local/share/rx/bin/rxssh -O exit <box>`.
 - **`unexpected EOF while looking for matching`:** your `bash` is 3.2 (stock macOS). Run `brew install bash` and make sure Homebrew's bin comes before `/bin` on PATH.

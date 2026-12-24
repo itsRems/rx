@@ -13,6 +13,13 @@
 #                  (default: the one nearest this machine's time zone)
 #   --no-pool      don't add it to RX_BOXES (a stack-only box)
 #
+# rx box own <user@host> [--name NAME] [--port N] [--no-pool]
+#
+# Uses a Linux machine you already have as a box: installs what rx needs on it
+# (git, flock, mise, Node; Debian/Ubuntu and Fedora), connects it as rx-<name>
+# (default: the host's first label) and adds it to RX_BOXES. The user must be
+# root, and able to log in with your SSH setup or with rx's key.
+#
 # Every railway command is printed before it runs. RX_SSH_KEY picks the key
 # (default ~/.ssh/id_ed25519_rx; made and registered when missing).
 set -euo pipefail
@@ -25,6 +32,99 @@ cfg="${RX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rx}"
 repo="${RX_BOX_REPO:-itsRems/rx}"
 branch="${RX_BOX_BRANCH:-box}"
 key="${RX_SSH_KEY:-$HOME/.ssh/id_ed25519_rx}"
+
+say() { printf 'rx box: %s\n' "$*" >&2; }
+
+# Add the box to a space-separated list variable in the config, keeping the
+# list's order; append the line when the variable isn't set there yet.
+add_to() { # add_to <VAR> <word>
+  local var="$1" word="$2" file="$cfg/config" cur
+  touch "$file"
+  cur="$(sed -n "s/^$var=\"\\(.*\\)\"\$/\\1/p" "$file" | tail -1)"
+  case " $cur " in *" $word "*) return 0 ;; esac
+  if grep -q "^$var=" "$file"; then
+    local new="${cur:+$cur }$word" tmp
+    tmp="$(mktemp "$file.XXXXXX")"
+    awk -v v="$var" -v n="$new" 'index($0, v "=") == 1 { $0 = v "=\"" n "\"" } { print }' "$file" > "$tmp"
+    mv -f "$tmp" "$file"
+  else
+    printf '%s="%s"\n' "$var" "$word" >> "$file"
+  fi
+  say "$var now: $(sed -n "s/^$var=\"\\(.*\\)\"\$/\\1/p" "$file" | tail -1)"
+}
+
+make_key() {
+  [ -f "$key" ] && return 0
+  say "making SSH key $key"
+  mkdir -p "$(dirname "$key")"
+  ssh-keygen -q -t ed25519 -f "$key" -N "" -C rx
+}
+
+if [ "${1:-}" = own ]; then
+  shift
+  target="${1:-}"; [ -n "$target" ] && [ "${target#-}" = "$target" ] || usage
+  shift
+  name=""; port=22; pool=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      --port) port="$2"; shift 2 ;;
+      --no-pool) pool=0; shift ;;
+      *) echo "rx box: unknown option $1" >&2; usage ;;
+    esac
+  done
+  case "$target" in *@*) user="${target%@*}"; host="${target##*@}" ;; *) user=root; host="$target" ;; esac
+  [ "$user" = root ] || { say "rx needs root on a box: it mirrors your folders at their own paths. Try root@$host"; exit 1; }
+  if [ -z "$name" ]; then
+    case "$host" in *[!0-9.]*) name="${host%%.*}" ;; *) name="$(printf '%s' "$host" | tr . -)" ;; esac
+  fi
+  case "$name" in ""|*[!A-Za-z0-9_-]*) say "--name takes letters, digits, - and _"; exit 1 ;; esac
+  alias="rx-$name"
+  make_key
+  opts=(-o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "$port")
+  only=(-F /dev/null -i "$key" -o IdentitiesOnly=yes)
+  if ! ssh "${only[@]}" -o BatchMode=yes "${opts[@]}" "root@$host" true 2>/dev/null; then
+    say "letting rx's key in, through your own SSH setup"
+    if ! ssh "${opts[@]}" "root@$host" 'umask 077; mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys' < "$key.pub"; then
+      say "can't log in as root@$host. Add this line to /root/.ssh/authorized_keys there, then run this again:"
+      cat "$key.pub" >&2
+      exit 1
+    fi
+  fi
+  say "installing git, flock, mise and Node on $host"
+  ssh "${only[@]}" "${opts[@]}" "root@$host" bash -s <<'BOX' || { say "setting up $host failed"; exit 1; }
+set -euo pipefail
+[ "$(uname)" = Linux ] || { echo "not a Linux machine" >&2; exit 1; }
+if command -v apt-get >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q >/dev/null
+  apt-get install -yq --no-install-recommends ca-certificates curl git rsync build-essential python3 \
+    unzip xz-utils jq procps util-linux perl >/dev/null
+elif command -v dnf >/dev/null; then
+  dnf install -yq ca-certificates curl git rsync gcc gcc-c++ make python3 unzip xz jq procps-ng util-linux perl tar >/dev/null
+else
+  for t in bash curl git flock tar python3; do
+    command -v "$t" >/dev/null || { echo "install $t first: no apt or dnf here" >&2; exit 1; }
+  done
+fi
+command -v mise >/dev/null || curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh >/dev/null 2>&1
+export MISE_YES=1
+# The Node for repos that pin none.
+if ! mise which node >/dev/null 2>&1; then mise use -g node@22 >/dev/null 2>&1; fi
+mise exec node -- corepack enable 2>/dev/null || true
+mise reshim
+echo "$(mise --version | head -1), node $(mise exec node -- node -v)"
+BOX
+  mkdir -p "$cfg"; touch "$cfg/ssh_config"; chmod 600 "$cfg/ssh_config"
+  if ! grep -qE "^Host $alias\$" "$cfg/ssh_config"; then
+    printf '\nHost %s\n  HostName %s\n  Port %s\n  User root\n  IdentityFile "%s"\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n' \
+      "$alias" "$host" "$port" "$key" >> "$cfg/ssh_config"
+  fi
+  [ "$pool" = 1 ] && add_to RX_BOXES "$alias"
+  if grep -q '^RX_BOX_ORDER=' "$cfg/config" 2>/dev/null; then add_to RX_BOX_ORDER "$alias"; fi
+  say "$alias is ready: rx --box $alias -- uname -a"
+  exit 0
+fi
 
 [ "${1:-}" = add ] || usage
 shift
@@ -58,7 +158,6 @@ if [ -z "$region" ]; then
   fi
 fi
 
-say() { printf 'rx box: %s\n' "$*" >&2; }
 run() { printf '+ railway %s\n' "$*" >&2; railway "$@"; }
 
 command -v railway >/dev/null || { say "needs the railway CLI (https://docs.railway.com/cli)"; exit 1; }
@@ -71,11 +170,7 @@ fi
 
 # The SSH key, made and registered once. A key can belong to one Railway
 # account only, so rx uses its own.
-if [ ! -f "$key" ]; then
-  say "making SSH key $key"
-  mkdir -p "$(dirname "$key")"
-  ssh-keygen -q -t ed25519 -f "$key" -N "" -C rx
-fi
+make_key
 fp="$(ssh-keygen -lf "$key.pub" | awk '{print $2}')"
 if ! railway ssh keys list 2>/dev/null | sed '/^Local Keys/,$d' | grep -qF "$fp"; then
   run ssh keys add --key "$key.pub" --name rx \
@@ -122,23 +217,6 @@ touch "$cfg/ssh_config"
 chmod 600 "$cfg/ssh_config"
 run ssh config --service "$name" --path "$cfg/ssh_config" -i "$key" --alias "$alias"
 
-# Add the box to a space-separated list variable in the config, keeping the
-# list's order; append the line when the variable isn't set there yet.
-add_to() { # add_to <VAR> <word>
-  local var="$1" word="$2" file="$cfg/config" cur
-  touch "$file"
-  cur="$(sed -n "s/^$var=\"\\(.*\\)\"\$/\\1/p" "$file" | tail -1)"
-  case " $cur " in *" $word "*) return 0 ;; esac
-  if grep -q "^$var=" "$file"; then
-    local new="${cur:+$cur }$word" tmp
-    tmp="$(mktemp "$file.XXXXXX")"
-    awk -v v="$var" -v n="$new" 'index($0, v "=") == 1 { $0 = v "=\"" n "\"" } { print }' "$file" > "$tmp"
-    mv -f "$tmp" "$file"
-  else
-    printf '%s="%s"\n' "$var" "$word" >> "$file"
-  fi
-  say "$var now: $(sed -n "s/^$var=\"\\(.*\\)\"\$/\\1/p" "$file" | tail -1)"
-}
 [ "$pool" = 1 ] && add_to RX_BOXES "$alias"
 # A config that pins box order gets the new box at the end (never reordered).
 grep -q '^RX_BOX_ORDER=' "$cfg/config" 2>/dev/null && add_to RX_BOX_ORDER "$alias"
