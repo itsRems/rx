@@ -220,6 +220,10 @@ if [ -z "$base" ]; then echo "rx: $root is outside RX_ROOTS ($roots), which is a
 if [ -z "$boxes" ] && [ -z "$box" ] && [ "$mac" = 0 ]; then
   echo "rx: no boxes configured (RX_BOXES in $RX_CONFIG_DIR/config); see SETUP.md" >&2; exit 2
 fi
+# git can't push a snapshot out of a clone whose history was cut short.
+if [ "$(git -C "$root" rev-parse --is-shallow-repository)" = true ]; then
+  echo "rx: this is a shallow clone (git clone --depth). Run this once, then try again: git fetch --unshallow" >&2; exit 125
+fi
 common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)"
 gitdir="$(git -C "$root" rev-parse --absolute-git-dir)"
 repo="$(basename "$(dirname "$common")")"
@@ -620,12 +624,7 @@ fi
 # connection opened before a redeploy stays up but talks to the removed
 # container and returns nothing. Then drop it and connect again, once.
 # It also installs, sent on stdin as a tar, rx's own box helpers.
-# A box refuses history cut short (git clone --depth) unless its copy allows it.
-shallow=""
-if [ "$(git -C "$root" rev-parse --is-shallow-repository)" = true ]; then
-  shallow=" git -C '$bare' config receive.shallowUpdate true;"
-fi
-init="$rpath; [ -d '$bare' ] || { mkdir -p '$(dirname "$bare")' && git init -q --bare '$bare'; };$shallow mkdir -p $rxd/bin $rxd/gc && in=\$(mktemp -d $rxd/in.XXXXXX) && tar -xf - -C \$in && mv -f \$in/rx-gc.sh $rxd/gc/rx-gc.sh && mv -f \$in/rx-setsid $rxd/bin/rx-setsid && mkdir -p /tmp/rx && mv -f \$in/run.sh /tmp/rx/run-$token.sh && rm -rf \$in; echo rx-ok"
+init="$rpath; [ -d '$bare' ] || { mkdir -p '$(dirname "$bare")' && git init -q --bare '$bare'; }; mkdir -p $rxd/bin $rxd/gc && in=\$(mktemp -d $rxd/in.XXXXXX) && tar -xf - -C \$in && mv -f \$in/rx-gc.sh $rxd/gc/rx-gc.sh && mv -f \$in/rx-setsid $rxd/bin/rx-setsid && mkdir -p /tmp/rx && mv -f \$in/run.sh /tmp/rx/run-$token.sh && rm -rf \$in; echo rx-ok"
 # BSD tar (macOS) needs these flags to leave Apple metadata out; GNU tar has none.
 if tar --version 2>/dev/null | grep -q bsdtar; then tarflags=(--no-xattrs --no-mac-metadata); else tarflags=(); fi
 payload() { COPYFILE_DISABLE=1 tar "${tarflags[@]}" -cf - -C "$RX_HOME/box" rx-gc.sh rx-setsid -C "$tmp" run.sh; }

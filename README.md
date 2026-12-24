@@ -96,7 +96,7 @@ git, gh, pushing and commit signing. Anything that needs your credentials, a win
 
 - **The first push of a big repo is slow.** The box is probably in a region far from you; uploads across an ocean through Railway's SSH gateway can drop to 0.2 MB/s. Make a box near you with `rx box add <name> --region <us-west|us-east|eu-west|southeast-asia>`.
 
-- **Exit 125:** the command never started on the box (it was unreachable, or the checkout failed). The lines above it say why; `rx doctor` checks every box.
+- **Exit 125:** the command never started on the box (the checkout is a shallow clone, the box was unreachable, or the checkout failed). The lines above it say why; `rx doctor` checks every box.
 - **`box busy (this run needs N of M slots); waiting`:** other runs hold the box's slots, and this one starts when they finish. Add a box (`rx box add box-2`) to spread checkouts out.
 - **`can't reach <box>`, or a run hangs right after a box redeployed:** rx keeps one SSH connection per box open for 10 minutes, and one opened before a redeploy can talk to the old box. rx reconnects once by itself; if that doesn't help, drop the connection with `~/.local/share/rx/bin/rxssh -O exit <box>`.
 - **`unexpected EOF while looking for matching`:** your `bash` is 3.2 (stock macOS). Run `brew install bash` and make sure Homebrew's bin comes before `/bin` on PATH.
