@@ -2,6 +2,8 @@
 
 Run your heavy commands on Linux boxes you own, as if they ran on your laptop.
 
+This is what I use, shared as is.
+
 ```sh
 rx -- pnpm test -- src/user.test.ts      # tests on a box, live output, real exit code
 rx --back -- pnpm run generate            # codegen on a box; the files it writes come back
